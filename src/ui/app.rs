@@ -32,6 +32,8 @@ pub struct StartupOptions {
     pub screenshot_timeout: Option<Duration>,
     /// Camera zoom factor applied after opening (screenshot mode, testing).
     pub zoom: Option<f32>,
+    /// Open this channel's details at start (screenshot mode, testing).
+    pub expand_channel: Option<usize>,
 }
 
 type OpenResult = anyhow::Result<Arc<dyn VolumeSource>>;
@@ -75,6 +77,7 @@ impl AmberApp {
         } else {
             AppConfig::load()
         };
+        super::style::apply(&cc.egui_ctx);
         let (renderer, gpu_error) = match &cc.wgpu_render_state {
             Some(rs) => {
                 let r = VolumeRenderer::new(rs);
@@ -427,6 +430,13 @@ impl AmberApp {
             .max_height(ui.available_height() * 0.62)
             .show(ui, |ui| {
                 for i in 0..v.channels.len() {
+                    // One id for the open state, made outside the row: ids made
+                    // inside `horizontal` depend on that child layout.
+                    let details_id = ui.make_persistent_id(("ch-details", i));
+                    if self.startup.expand_channel == Some(i) {
+                        self.startup.expand_channel = None;
+                        ui.data_mut(|d| d.insert_temp(details_id, true));
+                    }
                     ui.horizontal(|ui| {
                         let mut on = v.channels[i].visible;
                         if ui.checkbox(&mut on, "").changed() && !v.set_visible(i, on) {
@@ -434,8 +444,7 @@ impl AmberApp {
                         }
                         egui::color_picker::color_edit_button_rgb(ui, &mut v.channels[i].color);
                         let name = v.channels[i].name.clone();
-                        let id = ui.make_persistent_id(("ch-details", i));
-                        let mut open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+                        let mut open = ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false));
                         let size = egui::Vec2::splat(ui.spacing().icon_width);
                         let (_, icon) = ui.allocate_exact_size(size, egui::Sense::click());
                         egui::collapsing_header::paint_default_icon(
@@ -448,11 +457,10 @@ impl AmberApp {
                             .on_hover_text("Show display window, gain and histogram");
                         if icon.clicked() || label.clicked() {
                             open = !open;
-                            ui.data_mut(|d| d.insert_temp(id, open));
+                            ui.data_mut(|d| d.insert_temp(details_id, open));
                         }
                     });
-                    let id = ui.make_persistent_id(("ch-details", i));
-                    if ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
+                    if ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false)) {
                         ui.indent(("ch-indent", i), |ui| channel_details(ui, v, i));
                     }
                 }
@@ -669,11 +677,9 @@ impl AmberApp {
                     }
                     if v.errors > 0 {
                         ui.separator();
-                        ui.label(
-                            RichText::new(format!("{} read errors", v.errors))
-                                .color(Color32::LIGHT_RED),
-                        )
-                        .on_hover_text(v.last_error.clone().unwrap_or_default());
+                        let red = ui.visuals().error_fg_color;
+                        ui.label(RichText::new(format!("{} read errors", v.errors)).color(red))
+                            .on_hover_text(v.last_error.clone().unwrap_or_default());
                     }
                 }
             }

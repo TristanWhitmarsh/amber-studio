@@ -24,6 +24,7 @@ fn parse_args() -> StartupOptions {
                     .map(Duration::from_secs_f64)
             }
             "--zoom" => o.zoom = args.next().and_then(|s| s.parse().ok()),
+            "--expand-channel" => o.expand_channel = args.next().and_then(|s| s.parse().ok()),
             "--list-gpus" => {
                 list_gpus();
                 std::process::exit(0);
