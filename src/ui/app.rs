@@ -34,6 +34,8 @@ pub struct StartupOptions {
     pub zoom: Option<f32>,
     /// Open this channel's details at start (screenshot mode, testing).
     pub expand_channel: Option<usize>,
+    /// Crop box as fractions of the volume, lo xyz then hi xyz (testing).
+    pub crop: Option<[f32; 6]>,
 }
 
 type OpenResult = anyhow::Result<Arc<dyn VolumeSource>>;
@@ -62,6 +64,8 @@ pub struct AmberApp {
     icon: Option<egui::TextureHandle>,
     startup: StartupOptions,
     screenshot_requested: bool,
+    /// Crop face being dragged: (axis, upper face).
+    crop_drag: Option<(usize, bool)>,
     started: Instant,
     settled_frames: u32,
     screenshot_slot: Arc<parking_lot::Mutex<Option<Arc<egui::ColorImage>>>>,
@@ -125,6 +129,7 @@ impl AmberApp {
             icon,
             startup: startup.clone(),
             screenshot_requested: false,
+            crop_drag: None,
             started: Instant::now(),
             settled_frames: 0,
             screenshot_slot: Default::default(),
@@ -191,6 +196,12 @@ impl AmberApp {
                     Ok(mut v) => {
                         if let Some(z) = self.startup.zoom {
                             v.camera.distance /= z.max(1e-3);
+                        }
+                        if let Some(c) = self.startup.crop {
+                            let (_, hi) = v.volume_box();
+                            let lo = glam::Vec3::new(c[0], c[1], c[2]) * hi;
+                            let up = glam::Vec3::new(c[3], c[4], c[5]) * hi;
+                            v.crop = (lo, up);
                         }
                         v.camera.ortho = self.config.render.ortho;
                         self.config.add_recent(&op.path);
@@ -527,9 +538,62 @@ impl AmberApp {
             return;
         };
 
-        // Camera input.
+        // Viewport toolbar.
+        egui::Area::new(ui.scope_id().with("viewport-toolbar"))
+            .fixed_pos(rect.left_top() + Vec2::new(8.0, 8.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.toggle_value(&mut self.config.render.show_box, "Bounding box")
+                        .on_hover_text(
+                            "Show the bounding box. Drag the dots on its faces to crop the volume.",
+                        );
+                    if self.config.render.show_box
+                        && ui
+                            .add_enabled(v.is_cropped(), egui::Button::new("Reset crop"))
+                            .clicked()
+                    {
+                        v.reset_crop();
+                    }
+                });
+            });
+
+        let aspect = rect.width() / rect.height().max(1.0);
+        let r4 = [rect.left(), rect.top(), rect.width(), rect.height()];
+        let show_box = self.config.render.show_box;
+        if !show_box {
+            self.crop_drag = None;
+        }
+
+        // Crop handles: grab one with the left button to move that face.
+        let handles = if show_box {
+            crop_handles(v, aspect, r4)
+        } else {
+            Vec::new()
+        };
+        let near = |pos: egui::Pos2| {
+            handles
+                .iter()
+                .filter(|h| h.screen.distance(pos) <= HANDLE_RADIUS + 5.0)
+                .min_by(|a, b| a.screen.distance(pos).total_cmp(&b.screen.distance(pos)))
+                .map(|h| (h.axis, h.max_side))
+        };
+        let hovered_handle = resp.hover_pos().and_then(near);
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            self.crop_drag = ui.input(|i| i.pointer.press_origin()).and_then(near);
+        }
+
+        // Camera and crop input.
         let size = GVec2::new(rect.width(), rect.height());
-        if resp.double_clicked() {
+        if let Some((axis, max_side)) = self.crop_drag {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if resp.dragged() {
+                drag_crop_face(v, axis, max_side, resp.drag_delta(), aspect, r4);
+            }
+            if resp.drag_stopped() || !resp.dragged() {
+                self.crop_drag = None;
+            }
+        } else if resp.double_clicked() {
             v.reset_camera();
         } else if let Some(pos) = resp.interact_pointer_pos() {
             let d = resp.drag_delta();
@@ -548,14 +612,23 @@ impl AmberApp {
                 v.camera.pan(GVec2::new(d.x, d.y), rect.height());
             }
         }
+        if hovered_handle.is_some() && self.crop_drag.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
         if resp.hovered() {
+            // Zoom towards the point under the mouse (scroll wheel or pinch).
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                v.camera.zoom(scroll);
-            }
-            let zoom = ui.input(|i| i.zoom_delta());
-            if zoom != 1.0 {
-                v.camera.distance /= zoom;
+            let pinch = ui.input(|i| i.zoom_delta());
+            let f = (-scroll * 0.0015).exp() / pinch;
+            if f != 1.0 {
+                let anchor = resp.hover_pos().and_then(|p| {
+                    let ndc = GVec2::new(
+                        (p.x - rect.left()) / rect.width() * 2.0 - 1.0,
+                        1.0 - (p.y - rect.top()) / rect.height() * 2.0,
+                    );
+                    v.camera.zoom_anchor(ndc, aspect, v.crop)
+                });
+                v.camera.zoom_by(f, anchor);
             }
         }
 
@@ -577,14 +650,40 @@ impl AmberApp {
             painter.add(egui_wgpu::Callback::new_paint_callback(rect, cb));
         }
 
-        if self.config.render.show_box {
-            let vpm = v.camera.view_proj(rect.width() / rect.height().max(1.0));
-            let r = [rect.left(), rect.top(), rect.width(), rect.height()];
-            let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 190, 90, 110));
-            for (a, b) in v.box_edges() {
-                if let (Some(pa), Some(pb)) = (project(&vpm, a, r), project(&vpm, b, r)) {
-                    painter.line_segment([pa.into(), pb.into()], stroke);
+        if show_box {
+            let vpm = v.camera.view_proj(aspect);
+            let draw_box = |bx, stroke: Stroke| {
+                for (a, b) in Viewer::box_edges(bx) {
+                    if let (Some(pa), Some(pb)) = (project(&vpm, a, r4), project(&vpm, b, r4)) {
+                        painter.line_segment([pa.into(), pb.into()], stroke);
+                    }
                 }
+            };
+            if v.is_cropped() {
+                draw_box(
+                    v.volume_box(),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 190, 90, 45)),
+                );
+            }
+            draw_box(
+                v.crop,
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 190, 90, 170)),
+            );
+            // Handles, drawn after this frame's camera and crop changes.
+            for h in crop_handles(v, aspect, r4) {
+                let active = self.crop_drag == Some((h.axis, h.max_side))
+                    || (self.crop_drag.is_none() && hovered_handle == Some((h.axis, h.max_side)));
+                let r = if active {
+                    HANDLE_RADIUS + 2.0
+                } else {
+                    HANDLE_RADIUS
+                };
+                painter.circle(
+                    h.screen,
+                    r,
+                    AXIS_COLORS[h.axis],
+                    Stroke::new(1.5, Color32::WHITE),
+                );
             }
         }
 
@@ -635,56 +734,73 @@ impl AmberApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let fps = self.fps();
-            match &self.viewer {
-                None => {
+        let fps = self.fps();
+        // Right-hand figures first, so they always stay visible; the dataset
+        // name on the left is shortened when the window is narrow.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(format!("{fps:.0} FPS"));
+            let Some(v) = &self.viewer else {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new("No dataset").weak());
-                }
-                Some(v) => {
-                    let l0 = &v.src.levels()[0];
-                    let e = l0.extent();
-                    ui.label(v.path.display().to_string());
-                    ui.separator();
-                    ui.label(format!(
-                        "{}×{}×{} vox  ·  {:.0}×{:.0}×{:.0} µm",
-                        l0.shape[0], l0.shape[1], l0.shape[2], e[0], e[1], e[2]
-                    ));
-                    ui.separator();
-                    let lv = v.src.levels();
-                    ui.label(format!(
-                        "levels {}–{}",
-                        lv[v.info.finest_level.min(lv.len() - 1)].name,
-                        lv[v.info.coarsest_level.min(lv.len() - 1)].name
-                    ));
-                    ui.separator();
-                    ui.label(format!(
-                        "bricks {} / {} · queued {}",
-                        v.slots.resident(),
-                        v.slots.capacity(),
-                        v.loader.queued() + v.loader.in_flight()
-                    ));
-                    ui.separator();
-                    let gb = v.slots.atlas.bytes() as f64 / 1073741824.0;
-                    ui.label(format!(
-                        "GPU cache {:.0}% of {:.2} GB",
-                        100.0 * v.slots.resident() as f64 / v.slots.capacity().max(1) as f64,
-                        gb
-                    ));
-                    if v.is_loading() {
-                        ui.separator();
-                        ui.spinner();
-                    }
-                    if v.errors > 0 {
-                        ui.separator();
-                        let red = ui.visuals().error_fg_color;
-                        ui.label(RichText::new(format!("{} read errors", v.errors)).color(red))
-                            .on_hover_text(v.last_error.clone().unwrap_or_default());
-                    }
-                }
+                });
+                return;
+            };
+            ui.separator();
+            let gb = v.slots.atlas.bytes() as f64 / 1073741824.0;
+            ui.label(format!(
+                "GPU cache {:.0}% of {:.2} GB",
+                100.0 * v.slots.resident() as f64 / v.slots.capacity().max(1) as f64,
+                gb
+            ));
+            ui.separator();
+            ui.label(format!(
+                "bricks {} / {} · queued {}",
+                v.slots.resident(),
+                v.slots.capacity(),
+                v.loader.queued() + v.loader.in_flight()
+            ));
+            if v.is_loading() {
+                ui.spinner();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(format!("{fps:.0} FPS"));
+            if v.errors > 0 {
+                ui.separator();
+                let red = ui.visuals().error_fg_color;
+                ui.label(RichText::new(format!("{} read errors", v.errors)).color(red))
+                    .on_hover_text(v.last_error.clone().unwrap_or_default());
+            }
+            ui.separator();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let l0 = &v.src.levels()[0];
+                let e = l0.extent();
+                let lv = v.src.levels();
+                let dims = format!(
+                    "{}×{}×{} vox  ·  {:.0}×{:.0}×{:.0} µm",
+                    l0.shape[0], l0.shape[1], l0.shape[2], e[0], e[1], e[2]
+                );
+                let levels = format!(
+                    "levels {}–{}",
+                    lv[v.info.finest_level.min(lv.len() - 1)].name,
+                    lv[v.info.coarsest_level.min(lv.len() - 1)].name
+                );
+                // Room left for the name after the dimensions and levels.
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let text_w = |t: &str| {
+                    ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE))
+                        .size()
+                        .x
+                };
+                let others =
+                    text_w(&dims) + text_w(&levels) + 4.0 * ui.spacing().item_spacing.x + 20.0;
+                let name_w = (ui.available_width() - others).max(60.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(name_w);
+                    ui.add(egui::Label::new(crate::data::dataset_display_name(&v.path)).truncate())
+                        .on_hover_text(v.path.display().to_string());
+                });
+                ui.separator();
+                ui.label(dims);
+                ui.separator();
+                ui.label(levels);
             });
         });
     }
@@ -1101,4 +1217,64 @@ impl eframe::App for AmberApp {
 /// Used by `main` for the window icon.
 pub fn window_icon() -> Option<egui::IconData> {
     eframe::icon_data::from_png_bytes(ICON_PNG).ok()
+}
+
+/// Radius of the crop handles, in points.
+const HANDLE_RADIUS: f32 = 6.0;
+/// Handle colours per axis (x, y, z), as in 3D Slicer.
+const AXIS_COLORS: [Color32; 3] = [
+    Color32::from_rgb(230, 70, 70),
+    Color32::from_rgb(80, 200, 90),
+    Color32::from_rgb(70, 130, 240),
+];
+
+/// A crop handle: the centre of one face of the crop box.
+struct CropHandle {
+    axis: usize,
+    max_side: bool,
+    screen: egui::Pos2,
+}
+
+fn crop_face_centre(v: &Viewer, axis: usize, max_side: bool) -> glam::Vec3 {
+    let (lo, hi) = v.crop;
+    let mut p = (lo + hi) * 0.5;
+    p[axis] = if max_side { hi[axis] } else { lo[axis] };
+    p
+}
+
+fn crop_handles(v: &Viewer, aspect: f32, r4: [f32; 4]) -> Vec<CropHandle> {
+    let vpm = v.camera.view_proj(aspect);
+    let mut out = Vec::new();
+    for axis in 0..3 {
+        for max_side in [false, true] {
+            let p = crop_face_centre(v, axis, max_side);
+            if let Some(s) = project(&vpm, p, r4) {
+                out.push(CropHandle {
+                    axis,
+                    max_side,
+                    screen: egui::pos2(s[0], s[1]),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Move a crop face by a mouse drag: the drag is projected onto the face
+/// axis as it appears on screen.
+fn drag_crop_face(v: &mut Viewer, axis: usize, max_side: bool, d: Vec2, aspect: f32, r4: [f32; 4]) {
+    let vpm = v.camera.view_proj(aspect);
+    let p = crop_face_centre(v, axis, max_side);
+    let (vlo, vhi) = v.volume_box();
+    let len = (vhi[axis] - vlo[axis]) * 0.1;
+    let mut q = p;
+    q[axis] += len;
+    if let (Some(a), Some(b)) = (project(&vpm, p, r4), project(&vpm, q, r4)) {
+        let ax = Vec2::new(b[0] - a[0], b[1] - a[1]);
+        let l2 = ax.length_sq();
+        if l2 > 1e-4 {
+            let delta = d.dot(ax) / l2 * len;
+            v.move_crop_face(axis, max_side, p[axis] + delta);
+        }
+    }
 }

@@ -165,11 +165,52 @@ impl Camera {
         self.target += (-self.right() * delta.x + self.up() * delta.y) * per_px;
     }
 
-    /// Zoom by scroll amount (positive = closer).
+    /// Zoom by scroll amount (positive = closer), about the orbit centre.
     pub fn zoom(&mut self, scroll: f32) {
-        let f = (-scroll * 0.0015).exp();
-        self.distance =
-            (self.distance * f).clamp(self.scene_radius * 1e-5, self.scene_radius * 20.0);
+        self.zoom_by((-scroll * 0.0015).exp(), None);
+    }
+
+    /// Multiply the distance by `f` (< 1 = closer). With an `anchor`, the
+    /// camera is scaled about that point, so it stays at the same place on
+    /// screen (zoom to the mouse); both the eye and the orbit centre move.
+    pub fn zoom_by(&mut self, f: f32, anchor: Option<Vec3>) {
+        let d = (self.distance * f).clamp(self.scene_radius * 1e-5, self.scene_radius * 20.0);
+        let f = d / self.distance;
+        if let Some(a) = anchor {
+            self.target = a + (self.target - a) * f;
+        }
+        self.distance = d;
+    }
+
+    /// World-space ray (origin, unit direction) through a viewport point given
+    /// in normalised device coordinates (x right, y up, -1..1).
+    pub fn ray(&self, ndc: Vec2, aspect: f32) -> (Vec3, Vec3) {
+        let inv = self.view_proj(aspect).inverse();
+        let a = inv.project_point3(Vec3::new(ndc.x, ndc.y, 0.0));
+        let b = inv.project_point3(Vec3::new(ndc.x, ndc.y, 1.0));
+        (a, (b - a).normalize_or_zero())
+    }
+
+    /// The point to zoom towards for the mouse at `ndc`: where the mouse ray
+    /// meets the plane through the orbit centre facing the camera, moved along
+    /// the ray into `bounds` (the visible box) when the ray passes through it.
+    pub fn zoom_anchor(&self, ndc: Vec2, aspect: f32, bounds: (Vec3, Vec3)) -> Option<Vec3> {
+        let (o, d) = self.ray(ndc, aspect);
+        let fwd = self.forward();
+        let denom = d.dot(fwd);
+        if denom.abs() < 1e-6 {
+            return None;
+        }
+        let mut t = (self.target - o).dot(fwd) / denom;
+        let inv = Vec3::ONE / d;
+        let t0 = (bounds.0 - o) * inv;
+        let t1 = (bounds.1 - o) * inv;
+        let enter = t0.min(t1).max_element().max(0.0);
+        let exit = t0.max(t1).min_element();
+        if enter < exit {
+            t = t.clamp(enter, exit);
+        }
+        (t > 0.0).then(|| o + d * t)
     }
 
     /// Pixels per µm at distance `d` along the view direction (perspective), or
@@ -228,6 +269,27 @@ mod tests {
         let t = c.target;
         c.pan(Vec2::new(10.0, 0.0), 500.0);
         assert!((c.target - t).length() > 0.0);
+    }
+
+    #[test]
+    fn zoom_keeps_anchor_on_screen() {
+        for ortho in [false, true] {
+            let mut c = Camera::for_volume(Vec3::new(200.0, 100.0, 50.0));
+            c.ortho = ortho;
+            let aspect = 1.5;
+            let ndc = Vec2::new(0.6, -0.3);
+            let bounds = (Vec3::ZERO, Vec3::new(200.0, 100.0, 50.0));
+            let a = c.zoom_anchor(ndc, aspect, bounds).expect("anchor");
+            let before = c.view_proj(aspect).project_point3(a);
+            c.zoom_by(0.5, Some(a));
+            let after = c.view_proj(aspect).project_point3(a);
+            assert!(
+                (before.truncate() - after.truncate()).length() < 1e-3,
+                "ortho {ortho}: {before} -> {after}"
+            );
+            // The anchor really is under the mouse.
+            assert!((before.truncate() - ndc).length() < 1e-3);
+        }
     }
 
     #[test]

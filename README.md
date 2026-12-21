@@ -94,8 +94,16 @@ dataset.
 
 * Left drag: rotate
 * Right or middle drag, or Shift + left drag: pan
-* Scroll: zoom
+* Scroll: zoom towards the point under the mouse
 * Double click, or **View → Reset camera**: reset the view
+
+### Cropping
+
+Click **Bounding box** at the top left of the view. Dots appear in the middle
+of each face of the box (red = x, green = y, blue = z): drag a dot to move
+that face and crop the volume. Only the part inside the box is rendered and
+loaded, so a thin slab shows finer detail. **Reset crop** shows the whole
+volume again.
 
 ### Render modes
 

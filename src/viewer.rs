@@ -109,6 +109,8 @@ pub struct Viewer {
     stats_rx: Option<Receiver<Result<Vec<ChannelStats>>>>,
     norms: Option<Vec<Norm>>,
     pub camera: Camera,
+    /// Crop box (µm): only this part of the volume is rendered and loaded.
+    pub crop: (Vec3, Vec3),
     brick_max: HashMap<BrickId, Box<[f32]>>,
     ready: VecDeque<JobResult>,
     /// Bricks in `ready`: loaded but not uploaded yet, so not to be requested again.
@@ -283,6 +285,10 @@ impl Viewer {
             stats_rx: Some(rx),
             norms,
             camera,
+            crop: (
+                Vec3::ZERO,
+                Vec3::new(ext.x as f32, ext.y as f32, ext.z as f32),
+            ),
             brick_max: HashMap::new(),
             ready: VecDeque::new(),
             ready_ids: HashSet::new(),
@@ -453,6 +459,8 @@ impl Viewer {
         let mut cam = vec![c.target.x, c.target.y, c.target.z, c.distance];
         cam.extend_from_slice(&c.rotation.to_array());
         cam.push(if c.ortho { 1.0 } else { 0.0 });
+        cam.extend_from_slice(&self.crop.0.to_array());
+        cam.extend_from_slice(&self.crop.1.to_array());
         ViewKey {
             cam,
             vp: [vp[2] as u32, vp[3] as u32],
@@ -475,7 +483,34 @@ impl Viewer {
             k: self.camera.lod_k(vp[3]),
             ortho: self.camera.ortho,
             quality: s.quality,
-            clip: None,
+            clip: self.is_cropped().then_some(self.crop),
+        }
+    }
+
+    /// The whole volume (µm).
+    pub fn volume_box(&self) -> (Vec3, Vec3) {
+        let m = self.layout.world_max;
+        (Vec3::ZERO, Vec3::new(m.x as f32, m.y as f32, m.z as f32))
+    }
+
+    pub fn is_cropped(&self) -> bool {
+        self.crop != self.volume_box()
+    }
+
+    pub fn reset_crop(&mut self) {
+        self.crop = self.volume_box();
+    }
+
+    /// Move one face of the crop box: `axis` 0..3, `max_side` picks the upper
+    /// face. The box stays inside the volume and at least 0.5 % thick.
+    pub fn move_crop_face(&mut self, axis: usize, max_side: bool, value: f32) {
+        let (vlo, vhi) = self.volume_box();
+        let min_size = (vhi[axis] - vlo[axis]) * 0.005;
+        let (lo, hi) = &mut self.crop;
+        if max_side {
+            hi[axis] = value.clamp(lo[axis] + min_size, vhi[axis]);
+        } else {
+            lo[axis] = value.clamp(vlo[axis], hi[axis] - min_size);
         }
     }
 
@@ -708,6 +743,9 @@ impl Viewer {
     pub fn uniforms(&self, vp: [f32; 4], s: &RenderSettings) -> Uniforms {
         let mut u: Uniforms = bytemuck::Zeroable::zeroed();
         u.set_layout(&self.layout, &self.slots.atlas, PAGE_WIDTH);
+        // Rays are clipped to the crop box.
+        u.box_min = [self.crop.0.x, self.crop.0.y, self.crop.0.z, 0.0];
+        u.box_max = [self.crop.1.x, self.crop.1.y, self.crop.1.z, 0.0];
         let aspect = vp[2] / vp[3].max(1.0);
         let vpm = self.camera.view_proj(aspect);
         u.inv_view_proj = vpm.inverse().to_cols_array_2d();
@@ -748,14 +786,14 @@ impl Viewer {
     }
 
     /// The 12 edges of the volume box, for the overlay.
-    pub fn box_edges(&self) -> Vec<(Vec3, Vec3)> {
-        let m = self.layout.world_max;
-        let hi = Vec3::new(m.x as f32, m.y as f32, m.z as f32);
+    /// The 12 edges of a box.
+    pub fn box_edges(bx: (Vec3, Vec3)) -> Vec<(Vec3, Vec3)> {
+        let (lo, hi) = bx;
         let c = |i: u32| {
             Vec3::new(
-                if i & 1 != 0 { hi.x } else { 0.0 },
-                if i & 2 != 0 { hi.y } else { 0.0 },
-                if i & 4 != 0 { hi.z } else { 0.0 },
+                if i & 1 != 0 { hi.x } else { lo.x },
+                if i & 2 != 0 { hi.y } else { lo.y },
+                if i & 4 != 0 { hi.z } else { lo.z },
             )
         };
         let mut e = Vec::new();

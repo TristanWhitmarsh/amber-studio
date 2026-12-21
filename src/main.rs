@@ -24,6 +24,12 @@ fn parse_args() -> StartupOptions {
                     .map(Duration::from_secs_f64)
             }
             "--zoom" => o.zoom = args.next().and_then(|s| s.parse().ok()),
+            "--crop" => {
+                o.crop = args.next().and_then(|s| {
+                    let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    <[f32; 6]>::try_from(v).ok()
+                })
+            }
             "--expand-channel" => o.expand_channel = args.next().and_then(|s| s.parse().ok()),
             "--list-gpus" => {
                 list_gpus();
