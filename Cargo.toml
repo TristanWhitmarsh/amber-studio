@@ -1,0 +1,52 @@
+[package]
+name = "amber-studio"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Amber Studio: native 3D volume viewer for multiplexed serial-section (STPT) and OME-Zarr data"
+authors = ["Tristan Whitmarsh"]
+repository = "https://github.com/TristanWhitmarsh/amber-studio"
+readme = "README.md"
+license-file = "LICENSE"
+default-run = "amber-studio"
+
+[dependencies]
+eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+zarrs = "=0.23.15"
+glam = { version = "=0.34.4", features = ["bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+half = { version = "2.7", features = ["bytemuck"] }
+crossbeam-channel = "0.5.17"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+directories = "6"
+parking_lot = "0.12"
+pollster = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+blosc-src = "=0.3.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Installers: `cargo install cargo-packager --locked`, then `cargo packager --release`.
+[package.metadata.packager]
+product-name = "Amber Studio"
+identifier = "io.github.tristanwhitmarsh.amberstudio"
+category = "Graphics and Design"
+description = "3D volume viewer for multiplexed serial-section (STPT) and OME-Zarr data"
+before-packaging-command = "cargo build --release --bin amber-studio"
+out-dir = "dist"
+icons = ["assets/icon-32.png", "assets/icon-128.png", "assets/icon-256.png", "assets/icon-512.png", "assets/icon.ico"]
+binaries = [{ path = "amber-studio", main = true }]
+formats = ["deb", "appimage", "nsis", "wix", "app", "dmg"]
+
+[package.metadata.packager.deb]
+depends = ["libxkbcommon0", "libvulkan1"]
