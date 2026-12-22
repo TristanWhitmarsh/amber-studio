@@ -24,9 +24,9 @@ struct Uniforms {
     viewport: vec4<f32>,   // x, y, w, h in physical pixels
     box_min: vec4<f32>,
     box_max: vec4<f32>,
-    bg: vec4<f32>,
+    reserved: vec4<f32>,
     p0: vec4<f32>,         // step factor, density, quality (px), lod k
-    p1: vec4<u32>,         // mode (0 MIP, 1 composite), nearest z, level count, required lane mask
+    p1: vec4<u32>,         // unused, unused, level count, required lane mask
     p2: vec4<u32>,         // page-table width, groups in use, max steps, ortho
     atlas_slots: vec4<u32>,
     inv_atlas: vec4<f32>,
@@ -102,7 +102,6 @@ fn safe_inv(x: f32) -> f32 {
 
 @fragment
 fn fs_main(input: VOut) -> @location(0) vec4<f32> {
-    let bg = u.bg.rgb;
     let uv = (input.pos.xy - u.viewport.xy) / u.viewport.zw;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let pn = u.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
@@ -118,18 +117,16 @@ fn fs_main(input: VOut) -> @location(0) vec4<f32> {
     let t_enter = max(max(max(tlo.x, tlo.y), tlo.z), 0.0);
     let t_exit = min(min(thi.x, thi.y), thi.z);
     if (t_exit <= t_enter) {
-        return vec4<f32>(bg, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
     let step_factor = u.p0.x;
     let density = u.p0.y;
-    let mode = u.p1.x;
     let max_steps = u.p2.z;
     let n_levels = u.p1.z;
     let req = u.p1.w;
     let groups = u.p2.y;
 
-    var mx = array<f32, 16>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var acc = vec4<f32>(0.0);
     let jitter = hash(input.pos.xy);
     var t = t_enter;
@@ -148,10 +145,7 @@ fn fs_main(input: VOut) -> @location(0) vec4<f32> {
         var uvw = vec3<f32>(0.0);
         for (var l = want; l < n_levels; l = l + 1u) {
             let lv = u.levels[l];
-            var v = clamp(p * lv.inv_voxel.xyz, vec3<f32>(0.0), lv.shape.xyz - vec3<f32>(1e-3));
-            if (u.p1.y != 0u) {
-                v.z = floor(v.z) + 0.5;
-            }
+            let v = clamp(p * lv.inv_voxel.xyz, vec3<f32>(0.0), lv.shape.xyz - vec3<f32>(1e-3));
             let b = min(vec3<u32>(floor(v / u.brick.xyz)), lv.grid.xyz - vec3<u32>(1u));
             let idx = lv.grid.w + (b.z * lv.grid.y + b.y) * lv.grid.x + b.x;
             let e = decode_entry(textureSampleLevel(page_tex, page_samp, page_uv(idx), 0.0).rg);
@@ -207,15 +201,11 @@ fn fs_main(input: VOut) -> @location(0) vec4<f32> {
                 if (ch.win.z > 0.5) {
                     let raw = vals[c / 4u][c % 4u];
                     let w = clamp((raw - ch.win.x) * ch.win.y, 0.0, 1.0) * ch.color.a;
-                    if (mode == 0u) {
-                        mx[c] = max(mx[c], w);
-                    } else {
-                        col = col + w * ch.color.rgb;
-                        a = a + w;
-                    }
+                    col = col + w * ch.color.rgb;
+                    a = a + w;
                 }
             }
-            if (mode != 0u && a > 1e-4) {
+            if (a > 1e-4) {
                 let a_s = clamp(a, 0.0, 1.0) * 0.999;
                 let alpha = 1.0 - pow(1.0 - a_s, step_factor * density);
                 let c_s = col / a;
@@ -231,14 +221,6 @@ fn fs_main(input: VOut) -> @location(0) vec4<f32> {
         }
     }
 
-    if (mode == 0u) {
-        var col = vec3<f32>(0.0);
-        for (var c = 0u; c < 16u; c = c + 1u) {
-            if (u.channels[c].win.z > 0.5) {
-                col = col + mx[c] * u.channels[c].color.rgb;
-            }
-        }
-        return vec4<f32>(min(bg + col, vec3<f32>(1.0)), 1.0);
-    }
-    return vec4<f32>(acc.rgb + (1.0 - acc.a) * bg, 1.0);
+    // Black background.
+    return vec4<f32>(acc.rgb, 1.0);
 }

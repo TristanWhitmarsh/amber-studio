@@ -26,6 +26,24 @@ pub fn detect(path: &Path) -> Option<Detected> {
     None
 }
 
+/// The dataset folder for a path dropped on the window or given on the command
+/// line: a file means its folder, and a folder inside a dataset (a level, a
+/// section array) means the dataset around it, up to four levels up. Returns
+/// the folder itself when no dataset is found, so opening reports why.
+pub fn resolve_dataset(path: &Path) -> std::path::PathBuf {
+    let start = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    start
+        .ancestors()
+        .take(5)
+        .find(|p| p.is_dir() && detect(p).is_some())
+        .unwrap_or(start)
+        .to_path_buf()
+}
+
 /// Open a dataset folder. Adds derived coarse levels if needed so the coarsest
 /// level can be pinned on the GPU.
 pub fn open_volume(path: &Path, cache: Arc<ChunkCache>) -> Result<Arc<dyn VolumeSource>> {

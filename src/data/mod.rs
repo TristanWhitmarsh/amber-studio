@@ -9,14 +9,13 @@ pub mod chunk_cache;
 pub mod derived;
 pub mod ome;
 pub mod open;
-pub mod stats;
 pub mod stpt;
 pub mod synth;
 pub mod zarr_array;
 
 use std::path::Path;
 
-pub use open::open_volume;
+pub use open::{open_volume, resolve_dataset};
 
 /// Element type of the stored data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +87,8 @@ pub struct ChannelInfo {
     pub color: Option<[f32; 3]>,
     /// Default display window in raw data units, if any.
     pub window: Option<(f64, f64)>,
+    /// Value range for the window slider (OME `window.min`/`max`), if any.
+    pub range: Option<(f64, f64)>,
     /// Default visibility from the metadata, if any.
     pub active: Option<bool>,
 }
@@ -172,6 +173,11 @@ pub trait VolumeSource: Send + Sync {
             .iter()
             .map(|&c| self.read_box(c, level, bx))
             .collect()
+    }
+    /// Shape (x, y, z) of the smallest readable unit (chunk or inner chunk)
+    /// at `level`, if the level is stored.
+    fn chunk_shape(&self, _level: usize) -> Option<[u64; 3]> {
+        None
     }
     /// Extra key/value lines for the "dataset info" display.
     fn info_lines(&self) -> Vec<(String, String)> {

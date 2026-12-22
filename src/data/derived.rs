@@ -138,6 +138,11 @@ impl VolumeSource for DerivedPyramid {
     fn info_lines(&self) -> Vec<(String, String)> {
         self.inner.info_lines()
     }
+    fn chunk_shape(&self, level: usize) -> Option<[u64; 3]> {
+        (level < self.n_inner)
+            .then(|| self.inner.chunk_shape(level))
+            .flatten()
+    }
 
     fn read_box(&self, channel: usize, level: usize, bx: VoxelBox) -> Result<Vec<f32>> {
         Ok(self.read_box_multi(&[channel], level, bx)?.remove(0))

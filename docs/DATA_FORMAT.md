@@ -132,8 +132,8 @@ measured on the finest level with ≤ 32 M voxels (level 6 here).
 `registration/` holds per-section tables of tile positions (mosaic stitching).
 No translations between sections are stored, and the mosaics are already
 stitched and placed on a common canvas, so Amber Studio stacks the sections
-without shifting them. cyto-studio does the same for this layout; its bead-based
-alignment applies to optical slices, and there is one per section here.
+without shifting them. Bead-based alignment applies to optical slices, and
+there is one per section here.
 
 ## 2. OME-Zarr (NGFF)
 
@@ -167,7 +167,7 @@ RGBA texel.
 
 1. **`scale` is the same at every level.** `l.32/S001` also says
    `{"x": 0.56, "y": 0.56, "z": 0.5}`. Amber Studio multiplies by the level
-   factor (as cyto-studio does).
+   factor.
 2. **`scale.z` (0.5) is not the slice spacing.** It equals `raw_meta.zres`
    (the z-scan step of the microscope). The spacing between sections is
    `thickness` = 20 µm (`raw_meta.sectionres`), which matches the folder name

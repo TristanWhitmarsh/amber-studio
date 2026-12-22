@@ -1,4 +1,4 @@
-//! Persistent settings: recent datasets, render and performance settings, and
+//! Persistent settings: recent datasets, render settings, and
 //! per-dataset channel colours/windows. Stored as JSON in the platform config
 //! directory.
 
@@ -9,43 +9,28 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_RECENT: usize = 10;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum RenderMode {
-    #[default]
-    Mip,
-    Composite,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenderSettings {
-    pub mode: RenderMode,
     /// Composite opacity scale.
     pub density: f32,
     /// Ray step in voxels of the sampled level (smaller = better, slower).
     pub step: f32,
     /// LOD quality: wanted maximum projected voxel size in pixels.
     pub quality: f32,
-    pub nearest_z: bool,
-    pub background: [f32; 3],
-    pub show_box: bool,
+    /// Not saved: the overlay is always off at startup.
+    #[serde(skip)]
     pub show_stats: bool,
-    pub empty_skip: bool,
     pub ortho: bool,
 }
 
 impl Default for RenderSettings {
     fn default() -> Self {
         Self {
-            mode: RenderMode::Mip,
             density: 1.0,
             step: 0.5,
             quality: 1.0,
-            nearest_z: false,
-            background: [0.0, 0.0, 0.0],
-            show_box: true,
             show_stats: false,
-            empty_skip: true,
             ortho: false,
         }
     }
@@ -65,39 +50,16 @@ pub struct DatasetSettings {
     pub channels: Vec<ChannelSettings>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub recent: Vec<PathBuf>,
-    /// GPU brick cache budget (MiB).
-    pub gpu_budget_mb: u64,
-    /// Decoded chunk cache budget (MiB).
-    pub chunk_cache_mb: u64,
-    /// Brick size in voxels (x, y, z).
-    pub brick: [u32; 3],
-    /// Loader threads (0 = automatic).
-    pub loader_threads: usize,
     pub render: RenderSettings,
     pub datasets: BTreeMap<String, DatasetSettings>,
     /// Never written to disk (test / screenshot runs use defaults and leave the
     /// user's settings alone).
     #[serde(skip)]
     pub ephemeral: bool,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            recent: Vec::new(),
-            gpu_budget_mb: 1024,
-            chunk_cache_mb: 2048,
-            brick: [64, 64, 16],
-            loader_threads: 0,
-            render: RenderSettings::default(),
-            datasets: BTreeMap::new(),
-            ephemeral: false,
-        }
-    }
 }
 
 pub fn project_dirs() -> Option<directories::ProjectDirs> {
@@ -193,9 +155,10 @@ mod tests {
         let s = serde_json::to_string(&c).unwrap();
         let back: AppConfig = serde_json::from_str(&s).unwrap();
         assert_eq!(back, c);
-        // Missing fields take defaults.
-        let partial: AppConfig = serde_json::from_str(r#"{"gpu_budget_mb": 512}"#).unwrap();
-        assert_eq!(partial.gpu_budget_mb, 512);
-        assert_eq!(partial.brick, [64, 64, 16]);
+        // Missing fields take defaults; old fields are ignored.
+        let partial: AppConfig =
+            serde_json::from_str(r#"{"gpu_budget_mb": 512, "render": {"step": 0.25}}"#).unwrap();
+        assert_eq!(partial.render.step, 0.25);
+        assert_eq!(partial.render.density, 1.0);
     }
 }

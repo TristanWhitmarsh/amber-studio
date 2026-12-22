@@ -14,5 +14,6 @@ pub mod loader;
 pub mod lod;
 pub mod logging;
 pub mod render;
+pub mod system;
 pub mod ui;
 pub mod viewer;

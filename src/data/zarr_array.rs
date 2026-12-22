@@ -56,6 +56,9 @@ pub struct ZArray {
     pub dtype: Dtype,
     pub shape: Vec<u64>,
     pub chunks: Vec<u64>,
+    /// The smallest unit that can be read: the inner chunk of a sharded v3
+    /// array, otherwise `chunks`.
+    pub read_chunks: Vec<u64>,
     pub fill: f64,
     /// `_ARRAY_DIMENSIONS` (v2/xarray) or `dimension_names` (v3), if present.
     pub dim_names: Option<Vec<String>>,
@@ -171,6 +174,16 @@ impl ZArray {
         let array = Array::new_with_metadata(store.clone(), path, metadata)
             .map_err(|e| anyhow!("{path}: {e}"))?;
 
+        let read_chunks = meta
+            .get("codecs")
+            .and_then(|c| c.as_array())
+            .and_then(|c| {
+                c.iter()
+                    .find(|c| c.get("name").and_then(|n| n.as_str()) == Some("sharding_indexed"))
+            })
+            .and_then(|c| u64_list(c.pointer("/configuration/chunk_shape")))
+            .filter(|c| c.len() == chunks.len())
+            .unwrap_or_else(|| chunks.clone());
         Ok(ZArray {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             path: path.to_string(),
@@ -178,6 +191,7 @@ impl ZArray {
             dtype,
             shape,
             chunks,
+            read_chunks,
             fill,
             dim_names,
             partial,

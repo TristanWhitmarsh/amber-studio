@@ -310,11 +310,16 @@ impl OmeSource {
                 let window = oc
                     .and_then(|c| c.get("window"))
                     .and_then(|w| Some((w.get("start")?.as_f64()?, w.get("end")?.as_f64()?)));
+                let range = oc
+                    .and_then(|c| c.get("window"))
+                    .and_then(|w| Some((w.get("min")?.as_f64()?, w.get("max")?.as_f64()?)))
+                    .filter(|(a, b)| b > a);
                 let active = oc.and_then(|c| c.get("active")).and_then(|v| v.as_bool());
                 ChannelInfo {
                     name: label,
                     color,
                     window,
+                    range,
                     active,
                 }
             })
@@ -372,6 +377,14 @@ impl VolumeSource for OmeSource {
     }
     fn info_lines(&self) -> Vec<(String, String)> {
         self.info.clone()
+    }
+    fn chunk_shape(&self, level: usize) -> Option<[u64; 3]> {
+        let c = &self.arrays.get(level)?.read_chunks;
+        Some([
+            c[self.dims.x],
+            c[self.dims.y],
+            self.dims.z.map(|z| c[z]).unwrap_or(1),
+        ])
     }
 
     fn read_box(&self, channel: usize, level: usize, bx: VoxelBox) -> Result<Vec<f32>> {

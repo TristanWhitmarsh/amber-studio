@@ -10,16 +10,15 @@ use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText, St
 use eframe::egui_wgpu;
 use glam::Vec2 as GVec2;
 
-use crate::config::{AppConfig, RenderMode};
+use crate::config::AppConfig;
 use crate::data::chunk_cache::ChunkCache;
-use crate::data::{open_volume, VolumeSource};
+use crate::data::{open_volume, resolve_dataset, VolumeSource};
 use crate::logging::LogHandle;
 use crate::render::VolumeRenderer;
+use crate::system::Resources;
 use crate::viewer::{project, Viewer};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const CYTO_URL: &str = "https://github.com/TristanWhitmarsh/cyto-studio";
-const OPAL_URL: &str = "https://github.com/TristanWhitmarsh/opal-studio";
 pub const ICON_PNG: &[u8] = include_bytes!("../../assets/icon-256.png");
 
 /// Command-line options.
@@ -32,7 +31,7 @@ pub struct StartupOptions {
     pub screenshot_timeout: Option<Duration>,
     /// Camera zoom factor applied after opening (screenshot mode, testing).
     pub zoom: Option<f32>,
-    /// Open this channel's details at start (screenshot mode, testing).
+    /// Select this channel at start (screenshot mode, testing).
     pub expand_channel: Option<usize>,
     /// Crop box as fractions of the volume, lo xyz then hi xyz (testing).
     pub crop: Option<[f32; 6]>,
@@ -48,6 +47,8 @@ struct Opening {
 
 pub struct AmberApp {
     config: AppConfig,
+    /// GPU budget, chunk cache and threads, chosen at startup.
+    resources: Resources,
     renderer: Option<VolumeRenderer>,
     gpu_error: Option<String>,
     viewer: Option<Viewer>,
@@ -56,8 +57,8 @@ pub struct AmberApp {
     error: Option<String>,
     info_msg: Option<String>,
     show_about: bool,
-    show_open_path: bool,
-    open_path_text: String,
+    /// Crop box editing: the face handles are shown and can be dragged.
+    edit_box: bool,
     log: LogHandle,
     frame_times: VecDeque<f32>,
     last_frame: Instant,
@@ -102,6 +103,7 @@ impl AmberApp {
                 Some("No wgpu render state: GPU rendering is unavailable.".to_string()),
             ),
         };
+        let resources = Resources::detect(renderer.as_ref().map(|r| &r.adapter_info));
         let icon = image::load_from_memory(ICON_PNG).ok().map(|img| {
             let img = img.to_rgba8();
             let size = [img.width() as usize, img.height() as usize];
@@ -113,6 +115,7 @@ impl AmberApp {
         });
         let mut app = Self {
             config,
+            resources,
             renderer,
             gpu_error,
             viewer: None,
@@ -121,8 +124,7 @@ impl AmberApp {
             error: None,
             info_msg: None,
             show_about: false,
-            show_open_path: false,
-            open_path_text: String::new(),
+            edit_box: false,
             log,
             frame_times: VecDeque::new(),
             last_frame: Instant::now(),
@@ -135,16 +137,14 @@ impl AmberApp {
             screenshot_slot: Default::default(),
         };
         if let Some(p) = startup.open {
-            app.start_open(p, &cc.egui_ctx);
+            app.start_open(resolve_dataset(&p), &cc.egui_ctx);
         }
         app
     }
 
     fn start_open(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.close_dataset();
-        let cache = Arc::new(ChunkCache::new(
-            (self.config.chunk_cache_mb.max(64) * 1024 * 1024) as usize,
-        ));
+        let cache = Arc::new(ChunkCache::new(self.resources.chunk_cache as usize));
         self.chunk_cache = Some(cache.clone());
         let (tx, rx) = crossbeam_channel::bounded(1);
         let p = path.clone();
@@ -189,7 +189,7 @@ impl AmberApp {
                     op.path.clone(),
                     src,
                     renderer,
-                    &self.config,
+                    &self.resources,
                     saved.as_ref(),
                     wake,
                 ) {
@@ -275,11 +275,17 @@ impl AmberApp {
             }
         }
         s.push_str(&format!(
-            "GPU budget {} MiB, chunk cache {} MiB, brick {:?}\n",
-            self.config.gpu_budget_mb, self.config.chunk_cache_mb, self.config.brick
+            "GPU budget {}, chunk cache {}, {} loader threads\n",
+            self.resources.gpu_line(),
+            self.resources.cache_line(),
+            self.resources.threads
         ));
         if let Some(v) = &self.viewer {
             s.push_str(&format!("Dataset: {}\n", v.path.display()));
+            s.push_str(&format!(
+                "Brick {:?}, chunk {:?}\n",
+                v.layout.brick, v.chunk0
+            ));
             for (i, l) in v.src.levels().iter().enumerate() {
                 s.push_str(&format!(
                     "  level {i} {}: {:?} @ {:?} µm\n",
@@ -309,10 +315,6 @@ impl AmberApp {
                 {
                     ui.close();
                     self.open_dialog(&ctx);
-                }
-                if ui.button("Open path…").clicked() {
-                    ui.close();
-                    self.show_open_path = true;
                 }
                 ui.menu_button("Open Recent", |ui| {
                     if self.config.recent.is_empty() {
@@ -357,27 +359,6 @@ impl AmberApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
-            ui.menu_button("View", |ui| {
-                if ui.button("Reset camera").clicked() {
-                    if let Some(v) = &mut self.viewer {
-                        v.reset_camera();
-                    }
-                    ui.close();
-                }
-                ui.separator();
-                let r = &mut self.config.render;
-                ui.radio_value(&mut r.mode, RenderMode::Mip, "MIP (maximum intensity)");
-                ui.radio_value(&mut r.mode, RenderMode::Composite, "Composite");
-                ui.separator();
-                ui.checkbox(&mut r.nearest_z, "Nearest in z");
-                if ui.checkbox(&mut r.ortho, "Orthographic").changed() {
-                    if let Some(v) = &mut self.viewer {
-                        v.camera.ortho = r.ortho;
-                    }
-                }
-                ui.checkbox(&mut r.show_box, "Show bounding box");
-                ui.checkbox(&mut r.show_stats, "Show statistics overlay");
-            });
             ui.menu_button("Help", |ui| {
                 if ui.button("About Amber Studio").clicked() {
                     self.show_about = true;
@@ -398,91 +379,146 @@ impl AmberApp {
         });
     }
 
-    // ------------------------------------------------------------- side panel
-
-    fn side_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(v) = &mut self.viewer else {
-            ui.add_space(8.0);
-            ui.heading("Channels");
-            ui.label(RichText::new("No dataset open.").weak());
-            ui.add_space(6.0);
-            if ui.button("Open…").clicked() {
-                let ctx = ui.ctx().clone();
-                self.open_dialog(&ctx);
-            }
-            ui.add_space(12.0);
-            render_settings(ui, &mut self.config, None);
-            return;
-        };
-        ui.add_space(4.0);
-        ui.label(RichText::new(v.src.name()).strong())
-            .on_hover_text(v.path.display().to_string());
+    /// Buttons at the top of the left panel: crop box editing and view reset.
+    fn view_buttons(&mut self, ui: &mut egui::Ui) {
+        let has_view = self.viewer.is_some();
         ui.horizontal(|ui| {
-            ui.heading("Channels");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("None").clicked() {
-                    for i in 0..v.channels.len() {
-                        v.set_visible(i, false);
+            ui.add_enabled_ui(has_view, |ui| {
+                if icon_button(ui, Icon::AdjustBox, self.edit_box, true)
+                    .on_hover_text(
+                        "Adjust box: show the dots on the box faces; drag them to crop the volume.",
+                    )
+                    .clicked()
+                {
+                    self.edit_box = !self.edit_box;
+                }
+                let cropped = self.viewer.as_ref().is_some_and(|v| v.is_cropped());
+                if icon_button(ui, Icon::ResetBox, false, cropped)
+                    .on_hover_text("Reset box: show the whole volume again")
+                    .on_disabled_hover_text("Reset box: the volume is not cropped")
+                    .clicked()
+                {
+                    if let Some(v) = &mut self.viewer {
+                        v.reset_crop();
                     }
                 }
-                if ui.small_button("All").clicked() {
-                    for i in 0..v.channels.len() {
-                        if !v.set_visible(i, true) {
-                            break;
-                        }
+                if icon_button(ui, Icon::ResetView, false, true)
+                    .on_hover_text("Reset view: reset the camera (or double click the view)")
+                    .clicked()
+                {
+                    if let Some(v) = &mut self.viewer {
+                        v.reset_camera();
                     }
                 }
             });
         });
+    }
+
+    // ------------------------------------------------------------- side panel
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        self.view_buttons(ui);
+        ui.add_space(2.0);
         ui.separator();
+        // Pinned to the bottom of the panel.
+        egui::Panel::bottom("panel-bottom")
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.config.render.show_stats,
+                    "Show statistics overlay",
+                );
+                ui.add_space(4.0);
+            });
+        if let Some(i) = self.startup.expand_channel.take() {
+            if let Some(v) = &mut self.viewer {
+                v.selected = i.min(v.channels.len().saturating_sub(1));
+            } else {
+                self.startup.expand_channel = Some(i);
+            }
+        }
+        settings_section(ui, &mut self.config, self.viewer.as_mut());
+        ui.add_space(2.0);
+        ui.separator();
+        let Some(v) = &mut self.viewer else {
+            return;
+        };
         let mut too_many = false;
+        // Show or hide all channels. "All" means as many as can be shown at
+        // once, so with more than MAX_LANES channels the box still toggles.
+        let shown = v.channels.iter().filter(|c| c.visible).count();
+        let full = shown == v.channels.len().min(crate::cache::MAX_LANES);
+        let mut all = full && shown > 0;
+        ui.horizontal(|ui| {
+            ui.add_space(ROW_PAD);
+            if square_checkbox(ui, &mut all, shown > 0 && !full)
+                .on_hover_text("Show or hide all channels")
+                .clicked()
+            {
+                let show = !(full && shown > 0);
+                for i in 0..v.channels.len() {
+                    if !v.set_visible(i, show) {
+                        break;
+                    }
+                }
+            }
+        });
         egui::ScrollArea::vertical()
             .id_salt("channels")
-            .max_height(ui.available_height() * 0.62)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 for i in 0..v.channels.len() {
-                    // One id for the open state, made outside the row: ids made
-                    // inside `horizontal` depend on that child layout.
-                    let details_id = ui.make_persistent_id(("ch-details", i));
-                    if self.startup.expand_channel == Some(i) {
-                        self.startup.expand_channel = None;
-                        ui.data_mut(|d| d.insert_temp(details_id, true));
+                    // The whole row selects the channel; the checkbox and the
+                    // colour button inside it keep their own clicks.
+                    let bg = ui.painter().add(egui::Shape::Noop);
+                    let row = ui
+                        .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(ROW_PAD);
+                                let mut on = v.channels[i].visible;
+                                if square_checkbox(ui, &mut on, false).changed()
+                                    && !v.set_visible(i, on)
+                                {
+                                    too_many = true;
+                                }
+                                square_color_button(ui, &mut v.channels[i].color);
+                                ui.add(
+                                    egui::Label::new(v.channels[i].name.clone())
+                                        .selectable(false)
+                                        .truncate(),
+                                );
+                                // Fill the row so all of it is clickable.
+                                ui.allocate_space(Vec2::new(ui.available_width(), 0.0));
+                            });
+                        })
+                        .response;
+                    if row.clicked() {
+                        v.selected = i;
                     }
-                    ui.horizontal(|ui| {
-                        let mut on = v.channels[i].visible;
-                        if ui.checkbox(&mut on, "").changed() && !v.set_visible(i, on) {
-                            too_many = true;
-                        }
-                        egui::color_picker::color_edit_button_rgb(ui, &mut v.channels[i].color);
-                        let name = v.channels[i].name.clone();
-                        let mut open = ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false));
-                        let size = egui::Vec2::splat(ui.spacing().icon_width);
-                        let (_, icon) = ui.allocate_exact_size(size, egui::Sense::click());
-                        egui::collapsing_header::paint_default_icon(
-                            ui,
-                            if open { 1.0 } else { 0.0 },
-                            &icon,
-                        );
-                        let label = ui
-                            .add(egui::Button::new(name).frame(false))
-                            .on_hover_text("Show display window, gain and histogram");
-                        if icon.clicked() || label.clicked() {
-                            open = !open;
-                            ui.data_mut(|d| d.insert_temp(details_id, open));
-                        }
-                    });
-                    if ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false)) {
-                        ui.indent(("ch-indent", i), |ui| channel_details(ui, v, i));
-                    }
+                    let fill = if v.selected == i {
+                        ui.visuals().widgets.inactive.weak_bg_fill
+                    } else if row.hovered() {
+                        ui.visuals().faint_bg_color
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().set(
+                        bg,
+                        egui::epaint::RectShape::filled(
+                            row.rect.expand2(Vec2::new(0.0, 2.0)),
+                            4.0,
+                            fill,
+                        ),
+                    );
                 }
             });
         if too_many {
             self.info_msg = Some("At most 16 channels can be shown at the same time.".into());
         }
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt("settings")
-            .show(ui, |ui| render_settings(ui, &mut self.config, Some(v)));
     }
 
     // -------------------------------------------------------------- viewport
@@ -493,80 +529,21 @@ impl AmberApp {
         let ppp = ui.ctx().pixels_per_point();
         let fps = self.fps();
         let painter = ui.painter_at(rect);
-        let bg = self.config.render.background;
-        let bgc = Color32::from_rgb(
-            (bg[0] * 255.0) as u8,
-            (bg[1] * 255.0) as u8,
-            (bg[2] * 255.0) as u8,
-        );
 
         let Some(v) = &mut self.viewer else {
-            painter.rect_filled(rect, 0.0, bgc);
-            let msg = if let Some(op) = &self.opening {
-                format!(
-                    "Opening {} …  {:.0} s",
-                    op.path.display(),
-                    op.started.elapsed().as_secs_f32()
-                )
-            } else if let Some(e) = &self.gpu_error {
-                e.clone()
-            } else {
-                "File → Open… (Ctrl+O) to open an OME-Zarr or STPT Zarr folder".into()
-            };
-            if let Some(icon) = &self.icon {
-                if self.opening.is_none() {
-                    let s = 96.0;
-                    let r = egui::Rect::from_center_size(
-                        rect.center() - Vec2::new(0.0, 70.0),
-                        Vec2::splat(s),
-                    );
-                    painter.image(
-                        icon.id(),
-                        r,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::from_white_alpha(200),
-                    );
-                }
-            }
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                msg,
-                egui::FontId::proportional(16.0),
-                Color32::GRAY,
-            );
+            painter.rect_filled(rect, 0.0, Color32::BLACK);
             return;
         };
 
-        // Viewport toolbar.
-        egui::Area::new(ui.scope_id().with("viewport-toolbar"))
-            .fixed_pos(rect.left_top() + Vec2::new(8.0, 8.0))
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                ui.horizontal(|ui| {
-                    ui.toggle_value(&mut self.config.render.show_box, "Bounding box")
-                        .on_hover_text(
-                            "Show the bounding box. Drag the dots on its faces to crop the volume.",
-                        );
-                    if self.config.render.show_box
-                        && ui
-                            .add_enabled(v.is_cropped(), egui::Button::new("Reset crop"))
-                            .clicked()
-                    {
-                        v.reset_crop();
-                    }
-                });
-            });
-
         let aspect = rect.width() / rect.height().max(1.0);
         let r4 = [rect.left(), rect.top(), rect.width(), rect.height()];
-        let show_box = self.config.render.show_box;
-        if !show_box {
+        let edit_box = self.edit_box;
+        if !edit_box {
             self.crop_drag = None;
         }
 
         // Crop handles: grab one with the left button to move that face.
-        let handles = if show_box {
+        let handles = if edit_box {
             crop_handles(v, aspect, r4)
         } else {
             Vec::new()
@@ -650,7 +627,7 @@ impl AmberApp {
             painter.add(egui_wgpu::Callback::new_paint_callback(rect, cb));
         }
 
-        if show_box {
+        {
             let vpm = v.camera.view_proj(aspect);
             let draw_box = |bx, stroke: Stroke| {
                 for (a, b) in Viewer::box_edges(bx) {
@@ -659,18 +636,20 @@ impl AmberApp {
                     }
                 }
             };
-            if v.is_cropped() {
+            if edit_box && v.is_cropped() {
                 draw_box(
                     v.volume_box(),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 190, 90, 45)),
+                    Stroke::new(1.0, Color32::from_white_alpha(50)),
                 );
             }
-            draw_box(
-                v.crop,
-                Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 190, 90, 170)),
-            );
+            draw_box(v.crop, Stroke::new(1.2, Color32::from_white_alpha(200)));
             // Handles, drawn after this frame's camera and crop changes.
-            for h in crop_handles(v, aspect, r4) {
+            let handles = if edit_box {
+                crop_handles(v, aspect, r4)
+            } else {
+                Vec::new()
+            };
+            for h in handles {
                 let active = self.crop_drag == Some((h.axis, h.max_side))
                     || (self.crop_drag.is_none() && hovered_handle == Some((h.axis, h.max_side)));
                 let r = if active {
@@ -689,7 +668,7 @@ impl AmberApp {
 
         // Progress indicator.
         if busy {
-            let txt = if v.stats.is_none() && v.info.pinned_loaded == 0 {
+            let txt = if v.info.pinned_loaded == 0 {
                 "Loading overview…".to_string()
             } else {
                 format!(
@@ -715,7 +694,7 @@ impl AmberApp {
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_width(280.0);
-                        stats_overlay(ui, v, fps, cs);
+                        stats_overlay(ui, v, &self.resources, fps, cs);
                     });
                 });
         }
@@ -834,30 +813,6 @@ impl AmberApp {
                 self.info_msg = None;
             }
         }
-        if self.show_open_path {
-            let mut open = None;
-            let mut keep = true;
-            egui::Window::new("Open path")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut keep)
-                .show(ctx, |ui| {
-                    ui.label("Dataset folder:");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.open_path_text).desired_width(460.0),
-                    );
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui.button("Open").clicked() || enter {
-                        open = Some(PathBuf::from(self.open_path_text.trim()));
-                    }
-                });
-            if let Some(p) = open {
-                self.show_open_path = false;
-                self.start_open(p, ctx);
-            } else if !keep {
-                self.show_open_path = false;
-            }
-        }
         if self.show_about {
             let mut keep = true;
             egui::Window::new("About Amber Studio")
@@ -869,23 +824,34 @@ impl AmberApp {
                         if let Some(icon) = &self.icon {
                             ui.add(egui::Image::new((icon.id(), Vec2::splat(72.0))));
                         }
-                        ui.vertical(|ui| {
-                            ui.heading(format!("Amber Studio {VERSION}"));
-                            ui.label("Native 3D volume viewer for multiplexed serial-section (STPT) and OME-Zarr data.");
-                            ui.label("Part of the Opal Studio / Cyto Studio family.");
-                        });
+                        ui.label(format!("Version {VERSION}"));
                     });
-                    ui.add_space(6.0);
-                    ui.hyperlink_to("Cyto Studio (STPT viewer)", CYTO_URL);
-                    ui.hyperlink_to("Opal Studio (multiplexed imaging)", OPAL_URL);
-                    if let Some(r) = &self.renderer {
-                        ui.add_space(6.0);
-                        let i = &r.adapter_info;
-                        ui.label(RichText::new(format!("GPU: {} ({:?})", i.name, i.backend)).weak());
-                    }
-                    ui.label(RichText::new(format!("Logs: {}", self.log.dir.display())).weak());
                 });
             self.show_about = keep;
+        }
+    }
+
+    /// Open a folder (or a file inside one) dropped on the window, and outline
+    /// the view while something is dragged over it.
+    fn handle_drops(&mut self, ctx: &egui::Context, view: egui::Rect) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering {
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("drop-outline"),
+            ))
+            .rect_stroke(
+                view.shrink(1.0),
+                0.0,
+                Stroke::new(3.0, Color32::from_rgb(255, 190, 90)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        if let Some(p) = dropped {
+            let dir = resolve_dataset(&p);
+            tracing::info!("dropped {} -> {}", p.display(), dir.display());
+            self.start_open(dir, ctx);
         }
     }
 
@@ -963,141 +929,112 @@ impl AmberApp {
 const SHORTCUT_OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const SHORTCUT_QUIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
 
-fn channel_details(ui: &mut egui::Ui, v: &mut Viewer, i: usize) {
-    let stats = v.stats.as_ref().and_then(|s| s.get(i)).cloned();
-    let color = v.channels[i].color;
-    let c = &mut v.channels[i];
-    if let Some(s) = &stats {
-        if crate::ui::widgets::histogram(ui, s, &mut c.window, color) {
-            c.window_is_default = false;
-        }
-    }
-    let max = stats
-        .as_ref()
-        .map(|s| s.max)
-        .unwrap_or(c.window.1)
-        .max(c.window.1)
-        .max(1.0);
-    let min = stats
-        .as_ref()
-        .map(|s| s.min.min(0.0))
-        .unwrap_or(0.0)
-        .min(c.window.0);
-    let speed = ((max - min) / 500.0).max(1e-4);
-    ui.horizontal(|ui| {
-        ui.label("Window");
-        let a = ui.add(
-            egui::DragValue::new(&mut c.window.0)
-                .speed(speed)
-                .range(min..=max),
-        );
-        ui.label("–");
-        let b = ui.add(
-            egui::DragValue::new(&mut c.window.1)
-                .speed(speed)
-                .range(min..=max),
-        );
-        if a.changed() || b.changed() {
-            c.window_is_default = false;
-            if c.window.1 <= c.window.0 {
-                c.window.1 = c.window.0 + speed;
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Gain");
-        ui.add(egui::Slider::new(&mut c.opacity, 0.0..=4.0).max_decimals(2));
-    });
-    ui.horizontal(|ui| {
-        let auto = ui
-            .add_enabled(stats.is_some(), egui::Button::new("Auto"))
-            .on_hover_text("Median to 99.99th percentile, measured on a coarse level");
-        if auto.clicked() {
-            v.auto_window(i);
-        }
-        if let Some(s) = &stats {
-            ui.label(
-                RichText::new(format!("range {:.0}–{:.0}", s.min, s.max))
-                    .weak()
-                    .small(),
-            );
-        }
-    });
+/// Space before the checkbox in each channel row, inside its highlight.
+const ROW_PAD: f32 = 2.0;
+
+/// Width of the number fields in the settings section.
+const FIELD_WIDTH: f32 = 64.0;
+
+/// A number field of fixed width, for the settings grid.
+fn field(ui: &mut egui::Ui, value: egui::DragValue<'_>) -> egui::Response {
+    let h = ui.spacing().interact_size.y;
+    ui.add_sized([FIELD_WIDTH, h], value)
 }
 
-fn render_settings(ui: &mut egui::Ui, cfg: &mut AppConfig, v: Option<&mut Viewer>) {
-    egui::CollapsingHeader::new("Render settings")
-        .default_open(true)
+/// The section above the channel list: window and gain of the selected
+/// channel, then the render settings.
+fn settings_section(ui: &mut egui::Ui, cfg: &mut AppConfig, mut v: Option<&mut Viewer>) {
+    let label_w = 110.0;
+    let slider_w = (ui.available_width() - label_w - 8.0).max(60.0);
+    let r = &mut cfg.render;
+    let before = r.ortho;
+    egui::Grid::new("settings-grid")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .min_col_width(label_w)
         .show(ui, |ui| {
-            let r = &mut cfg.render;
-            ui.horizontal(|ui| {
-                ui.label("Mode");
-                ui.selectable_value(&mut r.mode, RenderMode::Mip, "MIP");
-                ui.selectable_value(&mut r.mode, RenderMode::Composite, "Composite");
-            });
-            if r.mode == RenderMode::Composite {
-                ui.add(egui::Slider::new(&mut r.density, 0.01..=10.0).logarithmic(true).text("Density"));
+            ui.spacing_mut().slider_width = slider_w;
+            // Window and gain of the selected channel (disabled with no dataset).
+            let enabled = v.is_some();
+            let mut dummy = ((0.0f32, 1.0f32), (0.0f32, 1.0f32), 1.0f32);
+            let (integer, window, range, gain) = match v.as_deref_mut() {
+                Some(v) => {
+                    let integer = !v.src.dtype().is_float();
+                    let i = v.selected.min(v.channels.len() - 1);
+                    let c = &mut v.channels[i];
+                    (integer, &mut c.window, c.range, &mut c.opacity)
+                }
+                None => (false, &mut dummy.0, dummy.1, &mut dummy.2),
+            };
+            let fmt = |x: f32| {
+                if integer {
+                    format!("{x:.0}")
+                } else {
+                    format!("{x:.4}")
+                }
+            };
+            let tip = format!("{} – {}", fmt(window.0), fmt(window.1));
+            ui.add_enabled(enabled, egui::Label::new("Window:"));
+            let mut w = egui::RangeSlider::new(&mut window.0, &mut window.1, range.0..=range.1)
+                .show_value(false);
+            if integer {
+                w = w.integer();
             }
-            ui.add(
-                egui::Slider::new(&mut r.step, 0.1..=2.0)
-                    .logarithmic(true)
-                    .text("Step (voxels)"),
+            ui.add_enabled(enabled, w).on_hover_text(tip);
+            ui.end_row();
+
+            let tip = format!("{gain:.2}");
+            ui.add_enabled(enabled, egui::Label::new("Gain:"));
+            ui.add_enabled(
+                enabled,
+                egui::Slider::new(gain, 0.0..=4.0).show_value(false),
             )
-            .on_hover_text("Ray step relative to the voxel size; smaller = sharper, slower");
-            ui.add(
-                egui::Slider::new(&mut r.quality, 0.25..=16.0)
-                    .logarithmic(true)
-                    .text("LOD (px/voxel)"),
-            )
-            .on_hover_text(
-                "Projected voxel size in pixels at which a finer level is loaded. Higher = faster and coarser.",
-            );
-            ui.checkbox(&mut r.nearest_z, "Nearest in z (no blending between sections)");
-            ui.checkbox(&mut r.empty_skip, "Skip empty space");
-            ui.horizontal(|ui| {
-                ui.label("Background");
-                egui::color_picker::color_edit_button_rgb(ui, &mut r.background);
-            });
-            if let Some(v) = v {
-                if ui.checkbox(&mut r.ortho, "Orthographic").changed() {
-                    v.camera.ortho = r.ortho;
-                }
-                if ui.button("Reset camera").clicked() {
-                    v.reset_camera();
-                }
-            }
+            .on_hover_text(tip);
+            ui.end_row();
+
+            let tip = "How opaque the volume is";
+            let d = egui::DragValue::new(&mut r.density)
+                .speed(0.01)
+                .range(0.01..=10.0)
+                .fixed_decimals(2);
+            ui.label("Density:").on_hover_text(tip);
+            field(ui, d).on_hover_text(tip);
+            ui.end_row();
+
+            let tip = "Ray step relative to the voxel size; smaller = sharper, slower";
+            let d = egui::DragValue::new(&mut r.step)
+                .speed(0.01)
+                .range(0.1..=2.0)
+                .fixed_decimals(2);
+            ui.label("Step (voxels):").on_hover_text(tip);
+            field(ui, d).on_hover_text(tip);
+            ui.end_row();
+
+            let tip = "Projected voxel size in pixels at which a finer level is loaded. \
+                       Higher = faster and coarser.";
+            let d = egui::DragValue::new(&mut r.quality)
+                .speed(0.02)
+                .range(0.25..=16.0)
+                .fixed_decimals(2);
+            ui.label("LOD (px/voxel):").on_hover_text(tip);
+            field(ui, d).on_hover_text(tip);
+            ui.end_row();
         });
-    egui::CollapsingHeader::new("Performance")
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.add(
-                egui::Slider::new(&mut cfg.gpu_budget_mb, 128..=16384)
-                    .logarithmic(true)
-                    .text("GPU MiB"),
-            );
-            ui.add(
-                egui::Slider::new(&mut cfg.chunk_cache_mb, 128..=32768)
-                    .logarithmic(true)
-                    .text("Chunk cache MiB"),
-            );
-            ui.horizontal(|ui| {
-                ui.label("Brick");
-                for b in &mut cfg.brick {
-                    ui.add(egui::DragValue::new(b).range(8..=256));
-                }
-            });
-            ui.add(egui::Slider::new(&mut cfg.loader_threads, 0..=64).text("Threads (0 = auto)"));
-            ui.label(
-                RichText::new("Applied when a dataset is opened.")
-                    .weak()
-                    .small(),
-            );
-        });
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut r.ortho, false, "Perspective");
+        ui.radio_value(&mut r.ortho, true, "Orthographic");
+    });
+    if r.ortho != before {
+        if let Some(v) = v {
+            v.camera.ortho = r.ortho;
+        }
+    }
 }
 
 fn stats_overlay(
     ui: &mut egui::Ui,
     v: &Viewer,
+    res: &Resources,
     fps: f32,
     cs: Option<crate::data::chunk_cache::ChunkCacheStats>,
 ) {
@@ -1132,7 +1069,6 @@ fn stats_overlay(
         row(ui, "Uploaded total", v.info.uploaded_total.to_string());
         row(ui, "Evictions", v.slots.evictions.to_string());
         row(ui, "Dropped (cache full)", v.info.dropped_full.to_string());
-        row(ui, "Loader threads", v.loader.threads().to_string());
         row(
             ui,
             "Loaded",
@@ -1159,6 +1095,28 @@ fn stats_overlay(
                 ),
             );
         }
+    });
+    ui.separator();
+    ui.label(RichText::new("Automatic settings").strong());
+    egui::Grid::new("auto-grid").num_columns(2).show(ui, |ui| {
+        let row = |ui: &mut egui::Ui, k: &str, val: String| {
+            ui.label(k);
+            ui.label(val);
+            ui.end_row();
+        };
+        let b = v.layout.brick;
+        row(ui, "GPU memory", res.gpu_line());
+        row(ui, "Chunk cache", res.cache_line());
+        row(ui, "Loader threads", v.loader.threads().to_string());
+        row(ui, "Brick", format!("{}×{}×{} voxels", b[0], b[1], b[2]));
+        row(
+            ui,
+            "Zarr chunk",
+            match v.chunk0 {
+                Some(c) => format!("{}×{}×{}", c[0], c[1], c[2]),
+                None => "unknown".into(),
+            },
+        );
     });
     ui.separator();
     ui.label(RichText::new("Resident bricks per level").small());
@@ -1202,7 +1160,8 @@ impl eframe::App for AmberApp {
             .default_size(300.0)
             .size_range(220.0..=520.0)
             .show(ui, |ui| self.side_panel(ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
+        let view = egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
+        self.handle_drops(&ctx, view.response.rect);
         self.dialogs(&ctx);
         self.screenshot_logic(&ctx);
     }
@@ -1212,6 +1171,136 @@ impl eframe::App for AmberApp {
         self.config.save();
         tracing::info!("exit");
     }
+}
+
+/// A square colour swatch with rounded corners that opens a colour picker.
+fn square_color_button(ui: &mut egui::Ui, rgb: &mut [f32; 3]) -> egui::Response {
+    ui.scope(|ui| {
+        let side = ui.spacing().interact_size.y;
+        ui.spacing_mut().interact_size = Vec2::splat(side);
+        let w = &mut ui.visuals_mut().widgets;
+        for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            v.corner_radius = egui::CornerRadius::same(4);
+        }
+        egui::color_picker::color_edit_button_rgb(ui, rgb)
+    })
+    .inner
+}
+
+/// Size of the square icon buttons at the top of the left panel, in points.
+const ICON_BUTTON: f32 = 30.0;
+
+#[derive(Clone, Copy)]
+enum Icon {
+    AdjustBox,
+    ResetBox,
+    ResetView,
+}
+
+/// A square button with a drawn icon.
+fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, enabled: bool) -> egui::Response {
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Button::new("")
+            .selected(selected)
+            .min_size(Vec2::splat(ICON_BUTTON)),
+    );
+    let enabled = enabled && ui.is_enabled();
+    let color = if enabled {
+        ui.style()
+            .interact_selectable(&resp, selected)
+            .fg_stroke
+            .color
+    } else {
+        ui.visuals()
+            .widgets
+            .noninteractive
+            .fg_stroke
+            .color
+            .gamma_multiply(0.45)
+    };
+    let p = ui.painter();
+    let c = resp.rect.center();
+    let stroke = Stroke::new(1.5, color);
+    let h = 8.0; // half the icon size
+    let button_fill = ui.style().interact_selectable(&resp, selected).weak_bg_fill;
+    match icon {
+        Icon::AdjustBox => {
+            // A box with crop handles on its sides (x red, y green).
+            let r = egui::Rect::from_center_size(c, Vec2::splat(2.0 * h));
+            p.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Middle);
+            for (pos, axis) in [
+                (r.left_center(), 0),
+                (r.right_center(), 0),
+                (r.center_top(), 1),
+                (r.center_bottom(), 1),
+            ] {
+                let fill = if enabled { AXIS_COLORS[axis] } else { color };
+                p.circle(pos, 2.2, fill, Stroke::new(1.0, button_fill));
+            }
+        }
+        Icon::ResetBox => {
+            // Four corner brackets: back to the full extent.
+            let l = 4.5;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = c + Vec2::new(sx * h, sy * h);
+                p.line_segment([corner, corner - Vec2::new(sx * l, 0.0)], stroke);
+                p.line_segment([corner, corner - Vec2::new(0.0, sy * l)], stroke);
+            }
+            p.rect_stroke(
+                egui::Rect::from_center_size(c, Vec2::splat(5.0)),
+                0.5,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        Icon::ResetView => {
+            // A circular arrow.
+            let rad = h - 0.5;
+            let (a0, a1) = (-0.35 * std::f32::consts::PI, 1.35 * std::f32::consts::PI);
+            let n = 24;
+            let pts: Vec<egui::Pos2> = (0..=n)
+                .map(|i| {
+                    let a = a0 + (a1 - a0) * i as f32 / n as f32;
+                    c + rad * Vec2::new(a.cos(), a.sin())
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, stroke));
+            // Arrowhead at the start of the arc, pointing back along it.
+            let tip = c + rad * Vec2::new(a0.cos(), a0.sin());
+            let tangent = Vec2::new(a0.sin(), -a0.cos()); // direction of decreasing angle
+            let normal = Vec2::new(-tangent.y, tangent.x);
+            let back = tip - tangent * 4.0;
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    tip + tangent * 1.5,
+                    back + normal * 3.0,
+                    back - normal * 3.0,
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+    }
+    resp
+}
+
+/// A checkbox the size of [`square_color_button`], with the same corners.
+fn square_checkbox(ui: &mut egui::Ui, checked: &mut bool, indeterminate: bool) -> egui::Response {
+    ui.scope(|ui| {
+        // The colour button's 1-point edge is drawn in its fill colour, so the
+        // visible swatch is 2 points smaller than the button.
+        let side = ui.spacing().interact_size.y - 2.0;
+        ui.spacing_mut().icon_width = side;
+        ui.spacing_mut().icon_width_inner = (side * 0.5).round();
+        let w = &mut ui.visuals_mut().widgets;
+        for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            v.corner_radius = egui::CornerRadius::same(4);
+            v.fg_stroke.width = v.fg_stroke.width.max(2.0);
+        }
+        ui.add(egui::Checkbox::new(checked, "").indeterminate(indeterminate))
+    })
+    .inner
 }
 
 /// Used by `main` for the window icon.

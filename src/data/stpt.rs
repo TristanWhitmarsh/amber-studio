@@ -1,5 +1,5 @@
 //! Reader for the STPT (serial two-photon tomography) mosaic layout written by
-//! `imaxt-mosaic`, as used by cyto-studio.
+//! `imaxt-mosaic`.
 //!
 //! Layout (see `docs/DATA_FORMAT.md`):
 //!
@@ -345,6 +345,7 @@ impl StptSource {
                     name,
                     color: None,
                     window: None,
+                    range: None,
                     active: None,
                 }
             })
@@ -454,6 +455,17 @@ impl VolumeSource for StptSource {
     }
     fn info_lines(&self) -> Vec<(String, String)> {
         self.info.clone()
+    }
+    fn chunk_shape(&self, level: usize) -> Option<[u64; 3]> {
+        // Each section is a separate array; the volume's z chunk is the
+        // optical-slice chunk inside one section.
+        let a = self.arrays.get(level)?.iter().flatten().next()?;
+        let c = &a.read_chunks;
+        Some([
+            c[self.dims.x],
+            c[self.dims.y],
+            self.dims.z.map(|z| c[z]).unwrap_or(1),
+        ])
     }
 
     fn read_box(&self, channel: usize, level: usize, bx: VoxelBox) -> Result<Vec<f32>> {

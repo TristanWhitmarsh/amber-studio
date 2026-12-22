@@ -168,6 +168,31 @@ impl BrickLayout {
     }
 }
 
+/// Choose the brick size (x, y, z voxels) from the volume and its chunk shape.
+///
+/// x = y: a size that lines up with the chunk tiling (divides the chunk, or the
+/// chunk divides it), preferring 64, then 128, then 32. z: the chunk depth if it
+/// is between 4 and 32, else 16; never deeper than the volume.
+pub fn auto_brick(shape: [u64; 3], chunk: Option<[u64; 3]>) -> [u32; 3] {
+    let aligned = |b: u64, c: u64| c > 0 && (c % b == 0 || b % c == 0);
+    let xy = match chunk {
+        Some(c) => [64u64, 128, 32]
+            .into_iter()
+            .find(|&b| aligned(b, c[0]) && aligned(b, c[1]))
+            .or_else(|| {
+                // Odd chunk sizes: a common divisor near 64.
+                (32..=128u64)
+                    .filter(|&b| c[0] % b == 0 && c[1] % b == 0)
+                    .min_by_key(|&b| b.abs_diff(64))
+            })
+            .unwrap_or(64),
+        None => 64,
+    };
+    let cz = chunk.map_or(1, |c| c[2]);
+    let z = if (4..=32).contains(&cz) { cz } else { 16 };
+    [xy as u32, xy as u32, z.min(shape[2]).max(1) as u32]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +251,18 @@ mod tests {
         // x 128..200 -> bricks 2,3 ; y 0..100 -> 0,1 ; z 80..100 -> 1
         assert_eq!(c.len(), 4);
         assert!(c.iter().all(|b| b.z == 1 && b.x >= 2));
+    }
+
+    #[test]
+    fn auto_brick_follows_chunks() {
+        let big = [20480, 24576, 200];
+        // STPT: 2D tiles one section thick.
+        assert_eq!(auto_brick(big, Some([4096, 4096, 1])), [64, 64, 16]);
+        assert_eq!(auto_brick(big, Some([32, 32, 1])), [64, 64, 16]);
+        // OME with 3D chunks.
+        assert_eq!(auto_brick(big, Some([96, 96, 8])), [32, 32, 8]);
+        assert_eq!(auto_brick(big, Some([1000, 1000, 64])), [50, 50, 16]);
+        // Thin volume, unknown chunks.
+        assert_eq!(auto_brick([500, 500, 5], None), [64, 64, 5]);
     }
 }

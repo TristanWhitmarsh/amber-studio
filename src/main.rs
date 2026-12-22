@@ -172,7 +172,8 @@ fn main() -> eframe::Result<()> {
         .with_title("Amber Studio")
         .with_app_id("amber-studio")
         .with_inner_size([1400.0, 900.0])
-        .with_min_inner_size([640.0, 400.0]);
+        .with_min_inner_size([640.0, 400.0])
+        .with_drag_and_drop(true);
     if let Some(icon) = amber_studio::ui::app::window_icon() {
         viewport = viewport.with_icon(icon);
     }

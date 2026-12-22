@@ -2,7 +2,6 @@
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 A native 3D volume viewer for multiplexed serial-section (STPT) and OME-Zarr data.
-Part of the Opal Studio / Cyto Studio family.
 
 Amber Studio opens large multi-channel Zarr datasets and renders them on the
 GPU. Every channel has its own colour and all channels are shown together in
@@ -72,8 +71,10 @@ On Linux you need the X11/Wayland and Vulkan development packages (see
 
     >amber-studio [DATASET_FOLDER]
 
-or use **File → Open…** (Ctrl+O) and choose the dataset folder. For STPT data,
-either the dataset folder or its `mos` folder works. **File → Open Recent**
+or use **File → Open…** (Ctrl+O) and choose the dataset folder, or drag the
+folder onto the window. Dropping a file or folder inside a dataset (such as
+`zarr.json`, a level folder or an STPT section) opens the whole dataset. For
+STPT data, either the dataset folder or its `mos` folder works. **File → Open Recent**
 lists the last 10 datasets.
 
 ### Channels
@@ -81,10 +82,13 @@ lists the last 10 datasets.
 The left panel has one row per channel:
 
 * **Checkbox**: show or hide the channel. A channel that is switched on loads
-  in the background.
+  in the background. The checkbox above the list shows or hides all channels.
 * **Colour swatch**: click to choose the channel colour.
-* **Name**: click to show the details: the display window (min / max over an
-  intensity histogram), **Gain** and **Auto** contrast.
+* **Row**: click to select the channel. The section above the list then
+  adjusts it: **Window**, a slider with two handles for the lowest and
+  highest value shown (hover to see the values), and **Gain** (hover to see
+  the value). The window slider covers the channel's range from the OME
+  metadata, or the data type's range (e.g. 0–65535 for 16-bit data).
 
 All channels are shown if there are 4 or fewer, otherwise the first 4. Up to 16
 channels can be shown at the same time. Colours and windows are remembered per
@@ -95,35 +99,34 @@ dataset.
 * Left drag: rotate
 * Right or middle drag, or Shift + left drag: pan
 * Scroll: zoom towards the point under the mouse
-* Double click, or **View → Reset camera**: reset the view
+* Double click, or **Reset view** (circular arrow, top of the left panel): reset the view
 
 ### Cropping
 
-Click **Bounding box** at the top left of the view. Dots appear in the middle
-of each face of the box (red = x, green = y, blue = z): drag a dot to move
-that face and crop the volume. Only the part inside the box is rendered and
-loaded, so a thin slab shows finer detail. **Reset crop** shows the whole
-volume again.
+Click **Adjust box** (the square with dots, top of the left panel). Dots appear in the middle of each face
+of the box (red = x, green = y, blue = z): drag a dot to move that face and
+crop the volume. Only the part inside the box is rendered and loaded, so a
+thin slab shows finer detail. **Reset box** (the corner brackets) shows the whole volume again.
 
-### Render modes
+### Rendering
 
-* **MIP** (default): maximum intensity per channel along each ray, colours added.
-* **Composite**: front-to-back blending; **Density** sets how opaque it is.
-* **Nearest in z**: no blending between serial sections (xy stays smooth).
-* **Orthographic** projection, background colour and bounding box are in the
-  side panel and the **View** menu.
+Channels are blended front to back (composite) on a black background, with
+interpolation between serial sections. **Density** sets how opaque the
+volume is. **Perspective** or **Orthographic** projection is chosen in the
+same section above the channel list, with **Step** and **LOD**.
 
 ### Quality vs speed
 
 * **LOD (px/voxel)**: how many screen pixels a voxel may cover before a finer
   level is loaded. 1 is full detail; 2–4 is faster and loads less.
 * **Step (voxels)**: sampling distance along the ray. Larger is faster.
-* **Skip empty space**: bricks whose maximum is below every channel's window
-  start are not refined.
+* Bricks whose maximum is below every channel's window start are skipped
+  (not refined).
 
 The status bar shows the dataset size in voxels and µm, the levels in use,
-bricks loaded / queued, GPU cache use and FPS. **View → Show statistics
-overlay** shows more.
+bricks loaded / queued, GPU cache use and FPS. **Show statistics overlay**, at
+the bottom of the left panel, shows more, including the automatic settings
+below.
 
 ## Supported data
 
@@ -136,9 +139,18 @@ overlay** shows more.
 
 ## Performance tips
 
-* **GPU memory**: the brick cache defaults to 1 GiB (Performance → GPU MiB).
-  More memory keeps more detail when you move around.
-* **Chunk cache**: decoded chunks are kept in RAM (default 2 GiB).
+Memory, threads and brick size are chosen automatically when a dataset opens:
+
+* **GPU memory**: half of the GPU's memory as reported by Vulkan (a quarter
+  of the RAM for integrated GPUs and Macs), between 256 MiB and 2 GiB. A
+  larger cache makes every frame slower, so 2 GiB is the most it picks. When
+  the GPU reports nothing (e.g. no Vulkan driver), 1 GiB. Set `AMBER_GPU_MB`
+  to choose it yourself.
+* **Chunk cache**: decoded chunks are kept in RAM, a quarter of the RAM
+  (between 512 MiB and 16 GiB). Set `AMBER_CACHE_MB` to choose it yourself.
+* **Loader threads**: one per CPU core, between 2 and 16.
+* **Brick size**: square in x and y and lined up with the Zarr chunks
+  (64, else 128 or 32 voxels); 16 deep in z, or the chunk depth.
 * **Chunking**: small chunks load much faster. Chunks of 512×512 per channel
   (or a sharded Zarr v3 store) are ideal; very large chunks (e.g. 4096×4096×4
   channels) work, but the first view of the full resolution is slower.

@@ -7,18 +7,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use crossbeam_channel::Receiver;
 use glam::{Vec3, Vec4};
 
 use crate::bricks::{BrickId, BrickLayout, MAX_LEVELS};
 use crate::cache::{plan_atlas, SlotCache, LANES_PER_GROUP, MAX_LANES};
 use crate::camera::Camera;
-use crate::config::{AppConfig, ChannelSettings, DatasetSettings, RenderMode, RenderSettings};
-use crate::data::stats::{compute_stats, ChannelStats};
+use crate::config::{ChannelSettings, DatasetSettings, RenderSettings};
 use crate::data::VolumeSource;
 use crate::loader::{GroupJob, Job, JobResult, Loader, Norm};
 use crate::lod::{traverse, LodView};
 use crate::render::{ChannelU, Uniforms, VolumeRenderer, PAGE_WIDTH};
+use crate::system::Resources;
 
 /// Default channel colours, chosen to read well on black.
 pub const PALETTE: [[f32; 3]; 10] = [
@@ -43,19 +42,6 @@ pub const UPLOAD_BUDGET: Duration = Duration::from_millis(3);
 pub const UPLOAD_BUDGET_IDLE: Duration = Duration::from_millis(12);
 pub const IDLE_AFTER: Duration = Duration::from_millis(300);
 pub const MAX_STEPS: u32 = 3000;
-/// Statistics use the finest level with at most this many voxels.
-pub const STATS_MAX_VOXELS: u64 = 32 << 20;
-
-/// Level used for channel statistics: fine enough that bright structures are not
-/// averaged away, small enough to read in about a second.
-pub fn stats_level(src: &dyn VolumeSource) -> usize {
-    let levels = src.levels();
-    levels
-        .iter()
-        .position(|l| l.shape.iter().product::<u64>() <= STATS_MAX_VOXELS)
-        .unwrap_or(levels.len() - 1)
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelState {
     pub name: String,
@@ -63,9 +49,10 @@ pub struct ChannelState {
     pub color: [f32; 3],
     /// Display window in raw data units.
     pub window: (f32, f32),
+    /// Limits of the window slider in raw data units: the metadata range, or
+    /// the data type's range.
+    pub range: (f32, f32),
     pub opacity: f32,
-    /// True until the window was set by metadata, saved settings, the user or auto-contrast.
-    pub window_is_default: bool,
 }
 
 /// Values for the status bar / statistics overlay.
@@ -90,7 +77,6 @@ struct ViewKey {
     vp: [u32; 2],
     quality: u32,
     lanes: u16,
-    empty_skip: bool,
     windows: Vec<u32>,
 }
 
@@ -98,16 +84,18 @@ pub struct Viewer {
     pub path: PathBuf,
     pub src: Arc<dyn VolumeSource>,
     pub layout: BrickLayout,
+    /// Chunk shape of the finest level (x, y, z), if known.
+    pub chunk0: Option<[u64; 3]>,
     pub slots: SlotCache,
     pub loader: Loader,
     pub channels: Vec<ChannelState>,
+    /// The channel whose window and gain the side panel edits.
+    pub selected: usize,
     /// lane -> visible channel using it
     lanes: [Option<usize>; MAX_LANES],
     /// lane -> channel whose data the atlas currently holds
     lane_data: [Option<usize>; MAX_LANES],
-    pub stats: Option<Vec<ChannelStats>>,
-    stats_rx: Option<Receiver<Result<Vec<ChannelStats>>>>,
-    norms: Option<Vec<Norm>>,
+    norms: Vec<Norm>,
     pub camera: Camera,
     /// Crop box (µm): only this part of the volume is rendered and loaded.
     pub crop: (Vec3, Vec3),
@@ -126,15 +114,18 @@ pub struct Viewer {
     pub load_time_total: Duration,
 }
 
-fn natural_norm(src: &dyn VolumeSource) -> Option<Norm> {
-    src.dtype().natural_range().map(|(lo, hi)| {
+/// Normalisation before upload: the data type's range for integer data, the
+/// slider range for floating-point data.
+fn channel_norm(src: &dyn VolumeSource, range: (f32, f32)) -> Norm {
+    let (lo, hi) = match src.dtype().natural_range() {
         // Signed integer data: normalise from 0 so the window maps simply.
-        let lo = if lo < 0.0 { 0.0 } else { lo };
-        Norm {
-            lo: lo as f32,
-            inv: 1.0 / (hi - lo) as f32,
-        }
-    })
+        Some((lo, hi)) => (lo.max(0.0) as f32, hi as f32),
+        None => (range.0.min(0.0), range.1),
+    };
+    Norm {
+        lo,
+        inv: 1.0 / (hi - lo).max(1e-6),
+    }
 }
 
 impl Viewer {
@@ -142,7 +133,7 @@ impl Viewer {
         path: PathBuf,
         src: Arc<dyn VolumeSource>,
         renderer: &mut VolumeRenderer,
-        cfg: &AppConfig,
+        res: &Resources,
         saved: Option<&DatasetSettings>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Viewer> {
@@ -150,11 +141,8 @@ impl Viewer {
         if n_levels > MAX_LEVELS {
             tracing::warn!("dataset has {n_levels} levels; only the first {MAX_LEVELS} are used");
         }
-        let brick = [
-            cfg.brick[0].clamp(8, 256),
-            cfg.brick[1].clamp(8, 256),
-            cfg.brick[2].clamp(1, 256),
-        ];
+        let chunk0 = src.chunk_shape(0);
+        let mut brick = crate::bricks::auto_brick(src.levels()[0].shape, chunk0);
         let mut levels = src.levels().to_vec();
         if levels.len() > MAX_LEVELS {
             // Keep the finest levels and the coarsest (for the pinned fallback).
@@ -162,22 +150,29 @@ impl Viewer {
             levels.truncate(MAX_LEVELS - 1);
             levels.push(last);
         }
-        let layout = BrickLayout::new(&levels, brick);
+        let mut layout = BrickLayout::new(&levels, brick);
+        // Too many bricks for the page table: use larger bricks.
+        while layout.total.div_ceil(PAGE_WIDTH) > renderer.max_texture_2d && brick[0] < 256 {
+            brick[0] *= 2;
+            brick[1] *= 2;
+            layout = BrickLayout::new(&levels, brick);
+        }
+        tracing::info!("brick {brick:?} (chunk {chunk0:?})");
         let page_rows = layout.total.div_ceil(PAGE_WIDTH);
         if page_rows > renderer.max_texture_2d {
             bail!(
-                "the dataset needs {} bricks, more than the page table supports; increase the brick size",
+                "the dataset needs {} bricks, more than the page table supports, even with 256-voxel bricks",
                 layout.total
             );
         }
         let n_ch = src.channels().len();
         let groups = n_ch.min(MAX_LANES).div_ceil(LANES_PER_GROUP) as u32;
-        let budget = cfg.gpu_budget_mb.max(64) * 1024 * 1024;
+        let budget = res.gpu_budget;
         let atlas = plan_atlas(layout.slot_dims(), groups, budget, renderer.max_texture_3d);
         let pinned_total = layout.bricks_in_level(layout.coarsest()) as usize;
         if (atlas.capacity as usize) < pinned_total + 16 {
             bail!(
-                "the GPU cache ({} bricks) cannot hold the coarsest level ({} bricks); increase the GPU memory budget",
+                "the GPU cache ({} bricks) cannot hold the coarsest level ({} bricks); set AMBER_GPU_MB to a larger GPU memory budget (MiB)",
                 atlas.capacity,
                 pinned_total
             );
@@ -193,31 +188,7 @@ impl Viewer {
         renderer.configure(atlas, layout.total);
         let slots = SlotCache::new(atlas, &layout);
 
-        let threads = if cfg.loader_threads > 0 {
-            cfg.loader_threads
-        } else {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 16)
-        };
-        let loader = Loader::new(src.clone(), threads, wake.clone());
-
-        // Statistics on the coarsest level, in the background.
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        {
-            let src = src.clone();
-            let level = stats_level(src.as_ref());
-            std::thread::Builder::new()
-                .name("stats".into())
-                .spawn(move || {
-                    let t = Instant::now();
-                    let r = compute_stats(src.as_ref(), level);
-                    tracing::info!("channel statistics in {:.2?}", t.elapsed());
-                    let _ = tx.send(r);
-                    wake();
-                })?;
-        }
+        let loader = Loader::new(src.clone(), res.threads, wake.clone());
 
         // Channels: saved settings > metadata > defaults.
         let saved_ok = saved.filter(|s| {
@@ -233,6 +204,14 @@ impl Viewer {
             .iter()
             .enumerate()
             .map(|(i, c)| {
+                // Slider limits: metadata range > data type range > 0..1.
+                let base = c
+                    .range
+                    .or(natural.map(|(lo, hi)| (lo.max(0.0), hi)))
+                    .map(|(a, b)| (a as f32, b as f32))
+                    .unwrap_or((0.0, 1.0));
+                let with_window =
+                    |w: (f32, f32)| (base.0.min(w.0), base.1.max(w.1).max(base.0.min(w.0) + 1e-6));
                 if let Some(s) = saved_ok {
                     let s = &s.channels[i];
                     return ChannelState {
@@ -240,49 +219,48 @@ impl Viewer {
                         visible: s.visible,
                         color: s.color,
                         window: s.window,
+                        range: with_window(s.window),
                         opacity: s.opacity,
-                        window_is_default: false,
                     };
                 }
                 let visible = match c.active {
                     Some(a) => a,
                     None => n_ch <= DEFAULT_VISIBLE || i < DEFAULT_VISIBLE,
                 };
-                let (window, default) = match c.window {
-                    Some((a, b)) if b > a => ((a as f32, b as f32), false),
-                    _ => (
-                        natural
-                            .map(|(lo, hi)| (lo.max(0.0) as f32, hi as f32))
-                            .unwrap_or((0.0, 1.0)),
-                        true,
-                    ),
+                // Window: metadata > the whole slider range.
+                let window = match c.window {
+                    Some((a, b)) if b > a => (a as f32, b as f32),
+                    _ => base,
                 };
                 ChannelState {
                     name: c.name.clone(),
                     visible,
                     color: c.color.unwrap_or(PALETTE[i % PALETTE.len()]),
                     window,
+                    range: with_window(window),
                     opacity: 1.0,
-                    window_is_default: default,
                 }
             })
             .collect();
 
         let ext = layout.world_max;
         let camera = Camera::for_volume(Vec3::new(ext.x as f32, ext.y as f32, ext.z as f32));
-        let norms = natural_norm(src.as_ref()).map(|n| vec![n; n_ch]);
+        let norms: Vec<Norm> = channels
+            .iter()
+            .map(|c| channel_norm(src.as_ref(), c.range))
+            .collect();
 
         let mut v = Viewer {
+            chunk0,
             path,
             src,
             layout,
             slots,
             loader,
             channels,
+            selected: 0,
             lanes: [None; MAX_LANES],
             lane_data: [None; MAX_LANES],
-            stats: None,
-            stats_rx: Some(rx),
             norms,
             camera,
             crop: (
@@ -382,13 +360,6 @@ impl Viewer {
         (max / LANES_PER_GROUP + 1) as u32
     }
 
-    pub fn auto_window(&mut self, ch: usize) {
-        if let Some(s) = self.stats.as_ref().and_then(|s| s.get(ch)) {
-            self.channels[ch].window = s.auto_window();
-            self.channels[ch].window_is_default = false;
-        }
-    }
-
     pub fn settings(&self) -> DatasetSettings {
         DatasetSettings {
             channels: self
@@ -406,52 +377,7 @@ impl Viewer {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.loader.queued() > 0
-            || self.loader.in_flight() > 0
-            || !self.ready.is_empty()
-            || self.stats_rx.is_some()
-    }
-
-    fn poll_stats(&mut self) {
-        let Some(rx) = &self.stats_rx else { return };
-        match rx.try_recv() {
-            Ok(Ok(stats)) => {
-                if self.norms.is_none() {
-                    // Floating-point data: normalise by the observed range.
-                    self.norms = Some(
-                        stats
-                            .iter()
-                            .map(|s| {
-                                let lo = s.min.min(0.0);
-                                let hi = s.max.max(lo + 1e-6);
-                                Norm {
-                                    lo,
-                                    inv: 1.0 / (hi - lo),
-                                }
-                            })
-                            .collect(),
-                    );
-                }
-                for (c, s) in self.channels.iter_mut().zip(&stats) {
-                    if c.window_is_default {
-                        c.window = s.auto_window();
-                        c.window_is_default = false;
-                    }
-                }
-                self.stats = Some(stats);
-                self.stats_rx = None;
-            }
-            Ok(Err(e)) => {
-                tracing::error!("statistics failed: {e:#}");
-                self.last_error = Some(format!("statistics: {e:#}"));
-                if self.norms.is_none() {
-                    self.norms = Some(vec![Norm { lo: 0.0, inv: 1.0 }; self.channels.len()]);
-                }
-                self.stats_rx = None;
-            }
-            Err(crossbeam_channel::TryRecvError::Empty) => {}
-            Err(_) => self.stats_rx = None,
-        }
+        self.loader.queued() > 0 || self.loader.in_flight() > 0 || !self.ready.is_empty()
     }
 
     fn view_key(&self, vp: [f32; 4], s: &RenderSettings) -> ViewKey {
@@ -466,12 +392,7 @@ impl Viewer {
             vp: [vp[2] as u32, vp[3] as u32],
             quality: s.quality.to_bits(),
             lanes: self.required_mask(),
-            empty_skip: s.empty_skip,
-            windows: if s.empty_skip {
-                self.channels.iter().map(|c| c.window.0.to_bits()).collect()
-            } else {
-                Vec::new()
-            },
+            windows: self.channels.iter().map(|c| c.window.0.to_bits()).collect(),
         }
     }
 
@@ -517,10 +438,7 @@ impl Viewer {
     /// Per-frame work. `vp` = viewport in physical pixels (x, y, w, h).
     /// Returns true while there is loading work (keep repainting).
     pub fn update(&mut self, renderer: &VolumeRenderer, vp: [f32; 4], s: &RenderSettings) -> bool {
-        self.poll_stats();
-        let Some(norms) = self.norms.clone() else {
-            return true;
-        };
+        let norms = self.norms.clone();
 
         // 1. Collect finished jobs.
         while let Ok(r) = self.loader.results.try_recv() {
@@ -657,7 +575,7 @@ impl Viewer {
             .map(|(i, c)| (i, c.window.0))
             .collect();
         let brick_max = &self.brick_max;
-        let empty_skip = s.empty_skip && !visible.is_empty();
+        let empty_skip = !visible.is_empty();
         let skip = |id: BrickId| -> bool {
             if !empty_skip {
                 return false;
@@ -752,23 +670,18 @@ impl Viewer {
         let eye = self.camera.eye();
         u.eye = [eye.x, eye.y, eye.z, 0.0];
         u.viewport = vp;
-        u.bg = [s.background[0], s.background[1], s.background[2], 1.0];
         u.p0 = [
             s.step.clamp(0.05, 4.0),
             s.density,
             s.quality.max(0.1),
             self.camera.lod_k(vp[3]),
         ];
-        u.p1[0] = match s.mode {
-            RenderMode::Mip => 0,
-            RenderMode::Composite => 1,
-        };
-        u.p1[1] = s.nearest_z as u32;
         u.p1[3] = self.required_mask() as u32;
         u.p2[1] = self.groups_in_use();
         u.p2[2] = MAX_STEPS;
         u.p2[3] = self.camera.ortho as u32;
-        if let Some(norms) = &self.norms {
+        {
+            let norms = &self.norms;
             for (lane, ch) in self.lanes.iter().enumerate() {
                 let Some(ch) = *ch else { continue };
                 let c = &self.channels[ch];
