@@ -198,11 +198,6 @@ impl ZArray {
         })
     }
 
-    /// True if large chunks are read block by block.
-    pub fn uses_partial_reads(&self) -> bool {
-        self.partial.is_some()
-    }
-
     fn typed(&self, bytes: Vec<u8>) -> ChunkData {
         macro_rules! conv {
             ($t:ty, $n:expr, $v:ident) => {

@@ -24,7 +24,6 @@ struct Uniforms {
     viewport: vec4<f32>,   // x, y, w, h in physical pixels
     box_min: vec4<f32>,
     box_max: vec4<f32>,
-    reserved: vec4<f32>,
     p0: vec4<f32>,         // step factor, density, quality (px), lod k
     p1: vec4<u32>,         // unused, unused, level count, required lane mask
     p2: vec4<u32>,         // page-table width, groups in use, max steps, ortho

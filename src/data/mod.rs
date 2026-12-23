@@ -142,7 +142,6 @@ impl VoxelBox {
 pub enum SourceKind {
     OmeZarr { version: String },
     Stpt,
-    Derived,
 }
 
 /// A multi-channel, multi-resolution 3D volume.

@@ -87,11 +87,6 @@ impl DerivedPyramid {
     pub fn inner(&self) -> &Arc<dyn VolumeSource> {
         &self.inner
     }
-
-    /// Number of levels stored in the dataset (the rest are derived).
-    pub fn stored_levels(&self) -> usize {
-        self.n_inner
-    }
 }
 
 /// Box-average `src` (size `ss`) by factor `f` into a box of size `ds`.

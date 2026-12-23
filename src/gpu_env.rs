@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct IcdFix {
     pub repaired: Vec<(PathBuf, PathBuf)>,
-    pub env_value: Option<String>,
 }
 
 const MANIFEST_DIRS: &[&str] = &[
@@ -85,14 +84,10 @@ pub fn fix_vulkan_icds(cache_dir: &Path) -> IcdFix {
         }
     }
     if !out.repaired.is_empty() {
-        let value = std::env::join_paths(&list)
-            .ok()
-            .and_then(|v| v.into_string().ok());
-        if let Some(v) = &value {
+        if let Ok(v) = std::env::join_paths(&list) {
             // Single-threaded at this point (called first thing in main).
             std::env::set_var("VK_ICD_FILENAMES", v);
         }
-        out.env_value = value;
     }
     out
 }

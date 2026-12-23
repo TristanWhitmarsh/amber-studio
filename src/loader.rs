@@ -60,7 +60,6 @@ struct Shared {
     cv: Condvar,
     in_flight: Mutex<HashSet<BrickId>>,
     stop: AtomicBool,
-    done: AtomicU64,
     bytes: AtomicU64,
 }
 
@@ -81,7 +80,6 @@ impl Loader {
             cv: Condvar::new(),
             in_flight: Mutex::new(HashSet::new()),
             stop: AtomicBool::new(false),
-            done: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
         });
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -135,10 +133,6 @@ impl Loader {
         self.shared.in_flight.lock().remove(id);
     }
 
-    pub fn completed(&self) -> u64 {
-        self.shared.done.load(Ordering::Relaxed)
-    }
-
     pub fn bytes_produced(&self) -> u64 {
         self.shared.bytes.load(Ordering::Relaxed)
     }
@@ -173,7 +167,6 @@ fn worker(
             }
         };
         let r = process(src.as_ref(), &job);
-        shared.done.fetch_add(1, Ordering::Relaxed);
         shared.bytes.fetch_add(
             r.groups.iter().map(|g| g.1.len() as u64 * 2).sum(),
             Ordering::Relaxed,

@@ -30,7 +30,7 @@ fn parse_args() -> StartupOptions {
                     <[f32; 6]>::try_from(v).ok()
                 })
             }
-            "--expand-channel" => o.expand_channel = args.next().and_then(|s| s.parse().ok()),
+            "--select-channel" => o.select_channel = args.next().and_then(|s| s.parse().ok()),
             "--list-gpus" => {
                 list_gpus();
                 std::process::exit(0);

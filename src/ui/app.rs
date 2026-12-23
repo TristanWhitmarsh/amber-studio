@@ -32,7 +32,7 @@ pub struct StartupOptions {
     /// Camera zoom factor applied after opening (screenshot mode, testing).
     pub zoom: Option<f32>,
     /// Select this channel at start (screenshot mode, testing).
-    pub expand_channel: Option<usize>,
+    pub select_channel: Option<usize>,
     /// Crop box as fractions of the volume, lo xyz then hi xyz (testing).
     pub crop: Option<[f32; 6]>,
 }
@@ -434,11 +434,11 @@ impl AmberApp {
                 );
                 ui.add_space(4.0);
             });
-        if let Some(i) = self.startup.expand_channel.take() {
+        if let Some(i) = self.startup.select_channel.take() {
             if let Some(v) = &mut self.viewer {
                 v.selected = i.min(v.channels.len().saturating_sub(1));
             } else {
-                self.startup.expand_channel = Some(i);
+                self.startup.select_channel = Some(i);
             }
         }
         settings_section(ui, &mut self.config, self.viewer.as_mut());

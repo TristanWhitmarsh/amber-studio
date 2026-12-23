@@ -33,7 +33,6 @@ pub struct Uniforms {
     pub viewport: [f32; 4],
     pub box_min: [f32; 4],
     pub box_max: [f32; 4],
-    pub reserved: [f32; 4],
     pub p0: [f32; 4],
     pub p1: [u32; 4],
     pub p2: [u32; 4],
@@ -372,10 +371,6 @@ impl VolumeRenderer {
 
     pub fn release(&mut self) {
         self.ds = None;
-    }
-
-    pub fn is_configured(&self) -> bool {
-        self.ds.is_some()
     }
 
     /// Upload one brick (RGBA16F bits, x fastest) into a slot of group `group`.
